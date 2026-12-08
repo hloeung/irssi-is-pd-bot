@@ -781,6 +781,7 @@ sub _compact_format_card {
         if ($clean_status =~ /\bUNACKNOWLEDGED\b/) {
             $status = "\x02\x0304$clean_status\x0f";
         } elsif ($clean_status =~ /\bACKNOWLEDGED\b/) {
+            $clean_status =~ s/🆗/🟠/;
             $status = "\x02\x0307$clean_status\x0f";
         } elsif ($clean_status =~ /\bRESOLVED\b/) {
             $status = "\x02\x0303$clean_status\x0f";
