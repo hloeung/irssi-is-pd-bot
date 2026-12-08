@@ -773,12 +773,28 @@ sub _compact_format_card {
         }
     }
 
-    # Ensure status has bold (and italics for TRIGGERED) if not already formatted
-    if (length($status) && $status !~ /\x02/) {
-        $status =~ s/\x0f+$//;
-        if ($status =~ /TRIGGERED/) {
-            $status = "\x02\x1d$status\x0f";
-        } else {
+    # Restore status colors (and bold/italics) when not already color-coded
+    if (length($status) && $status !~ /(?:\x03|\x04|\x1b\[)/) {
+        my $clean_status = _clean_text($status);
+        $clean_status =~ s/^\s+|\s+$//g;
+
+        if ($clean_status =~ /\bUNACKNOWLEDGED\b/) {
+            $status = "\x02\x0304$clean_status\x0f";
+        } elsif ($clean_status =~ /\bACKNOWLEDGED\b/) {
+            $status = "\x02\x0307$clean_status\x0f";
+        } elsif ($clean_status =~ /\bRESOLVED\b/) {
+            $status = "\x02\x0303$clean_status\x0f";
+        } elsif ($clean_status =~ /\bESCALATED\b/) {
+            # We have to use ANSI because irssi doesn't support hex color codes - https://github.com/irssi/irssi/issues/1508
+            $status = "\x1b[1;38;2;82;50;204m$clean_status\x1b[0m";
+        } elsif ($clean_status =~ /\b(?:RE)?ASSIGNED\b/) {
+            $status = "\x02\x0308$clean_status\x0f";
+        } elsif ($clean_status =~ /\bSNOOZED\b/) {
+            $status = "\x02\x0312$clean_status\x0f";
+        } elsif ($clean_status =~ /\bTRIGGERED\b/) {
+            $status = "\x02\x1d\x0304$clean_status\x0f";
+        } elsif ($status !~ /\x02/) {
+            $status =~ s/\x0f+$//;
             $status = "\x02$status\x0f";
         }
     }
