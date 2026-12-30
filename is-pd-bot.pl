@@ -786,8 +786,7 @@ sub _compact_format_card {
         } elsif ($clean_status =~ /\bRESOLVED\b/) {
             $status = "\x02\x0303$clean_status\x0f";
         } elsif ($clean_status =~ /\bESCALATED\b/) {
-            # We have to use ANSI because irssi doesn't support hex color codes - https://github.com/irssi/irssi/issues/1508
-            $status = "\x1b[1;38;2;82;50;204m$clean_status\x1b[0m";
+            $status = "\x02\x0347$clean_status\x0f";
         } elsif ($clean_status =~ /\b(?:RE)?ASSIGNED\b/) {
             $status = "\x02\x0308$clean_status\x0f";
         } elsif ($clean_status =~ /\bSNOOZED\b/) {
