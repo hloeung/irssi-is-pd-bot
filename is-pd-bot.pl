@@ -502,6 +502,43 @@ my $URL_SEP_PAT = qr{
     )
 }x;
 
+my $PD_ID_PAT      = qr/(?:P[A-Z0-9]{6}|Q[A-Z0-9]{13})/;
+my $STATUS_PAT     = qr/(?:🚨 TRIGGERED|(?:🆗|🟠) ACKNOWLEDGED|(?:‼|‼️|!!) UNACKNOWLEDGED|📤 ESCALATED|📥 (?:RE)?ASSIGNED|💤 SNOOZED|✅ RESOLVED)/;
+my $COLOR_OPEN_RE  = qr/(?:\x03\d{1,2}(?:,\d{1,2})?|\x04[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)+/;
+# Matches a trailing matterircd reply quote with optional IRC formatting; requires balanced
+# parentheses (plus up to 5 unclosed '(' from truncated previews) so mid-line "(re @...)"
+# text cannot match across into a trailing "(AlertName)" or URL parenthesis.
+my $REPLY_QUOTE_RE = qr{
+    (?|
+        \s+ ($FMT_RE) ()
+        |
+        ($COLOR_OPEN_RE) \s+ ($FMT_RE)
+        |
+        ^ ($FMT_RE) ()
+    )
+    (
+        \(
+        $FMT_RE
+        re\s+
+        $FMT_RE
+        \@
+        (?&RPAREN)
+        (?> \( (?&RPAREN) ){0,5}
+        \)
+        $FMT_RE
+    )
+    \s*\z
+    (?(DEFINE)
+        (?<RPAREN>
+            (?>
+                [^()]+
+                |
+                \( (?> (?&RPAREN) ) \)
+            )*
+        )
+    )
+}x;
+
 my $IRC_LINK_OPEN  = qr/(?:[\x02\x11\x16\x1d\x1e\x1f]|\x03\d{1,2}(?:,\d{1,2})?|\x04[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)*/;
 my $IRC_LINK_CLOSE = qr/[\x02\x03\x04\x0f\x11\x16\x1d\x1e\x1f]*/;
 my $URL_CHAR       = qr/[^\s()\x02\x03\x04\x0f\x11\x16\x1d\x1e\x1f]/;
@@ -606,11 +643,13 @@ sub _compact_format_card {
     return @$lines unless @block_lines;
 
     # Main line: extract replay timestamp, thread tag, description, and PagerDuty URL
-    my ($ts, $tag, $pd_url, $desc) = ('', '', '', '');
+    my ($ts, $tag, $pd_url, $desc, $reply_quote) = ('', '', '', '', '');
     if ($main) {
         my $m = $main;
-        $m =~ s/\s*\(re\s*\@.*?\)\s*$//;
         $m =~ s/$SPACE_RE/ /g;
+        if ($m =~ s/$REPLY_QUOTE_RE//) {
+            $reply_quote = $1 . $2 . $3;
+        }
 
         # Extract replay timestamp ([YYYY-MM-DD HH:MM], [H:MM], or H:MM>)
         if ($m =~ s/^\s*($FMT_RE$TS_PAT$FMT_RE)\s*//) {
@@ -668,6 +707,7 @@ sub _compact_format_card {
     #    KEEP everything else and seamlessly stitch wrapped continuation lines!
     my ($alert_id, $status, $assignee) = ('', '', '');
     my (@table_headers, @extra_fields);
+    my $saw_table = 0;
     my $in_table_row = 0;
     my $in_actions = 0;
     my @kept_lines;
@@ -676,15 +716,18 @@ sub _compact_format_card {
         my $content = $bl;
         $content =~ s/$SPACE_RE/ /g;
 
-        # Strip thread reply quote if wrapped onto attachment block lines
-        $content =~ s/\s*\(re\s*\@.*?\)\s*$//;
-
         # Strip leading whitespace accepted by classifier before removing prefixes
         $content =~ s/^\s*//;
         $content =~ s/^$FMT_RE$TS_PAT$FMT_RE\s*//;
         $content =~ s/^$FMT_RE$TAG_PAT$FMT_RE\s*//;
         $content =~ s/^$FMT_RE(?:\xF0\x9F\xAE\x87|🮇|\|)$FMT_RE\s*//;
         $content =~ s/^\s+|\s+$//g;
+
+        # Extract trailing thread reply quote (preserving IRC color codes) before table/link parsing
+        if ($content =~ s/$REPLY_QUOTE_RE//) {
+            $reply_quote = $1 . $2 . $3;
+            $content =~ s/\s+$//;
+        }
         next if $content eq '';
 
         my $clean = _clean_text($content);
@@ -693,6 +736,7 @@ sub _compact_format_card {
         # Omit Table header (\x02Alert ID ... Status ... Assignee\x02) and record column order
         if ($clean =~ /^Alert ID\s{2,}/) {
             @table_headers = split(/\s{2,}/, $clean);
+            $saw_table = 1;
             $in_table_row = 1;
             next;
         }
@@ -773,6 +817,16 @@ sub _compact_format_card {
         }
     }
 
+    # Avoid re-compacting messages already formatted by a prior pass or another script
+    if (!$saw_table) {
+        my $clean_main = defined($main) ? _clean_text($main) : '';
+        if ($clean_main =~ /\b$PD_ID_PAT\s+$STATUS_PAT/
+            || $clean_main =~ /$STATUS_PAT\s+$PD_ID_PAT\b/
+            || grep { _clean_text($_) =~ /(?:🮇|\|)\s*(?:➥|\xE2\x9E\xA5)\s*PagerDuty\s*\(/ } @block_lines) {
+            return @$lines;
+        }
+    }
+
     # Restore status colors (and bold/italics) when not already color-coded
     if (length($status) && $status !~ /(?:\x03|\x04|\x1b\[)/) {
         my $clean_status = _clean_text($status);
@@ -799,15 +853,29 @@ sub _compact_format_card {
         }
     }
 
+    # Strip redundant leading incident ID + status or "Snoozed " echoed in fallback headers
+    if ($saw_table && length($desc) && length($alert_id) && length($status)) {
+        my $raw_aid = _clean_text($alert_id);
+        $desc =~ s/^((?:[^\s:]+:\s+)?)$FMT_RE\Q$raw_aid\E$FMT_RE\s+$FMT_RE$STATUS_PAT$FMT_RE\s*/$1/;
+        $desc =~ s/^($FMT_RE)Snoozed\s+/$1/i if $status =~ /\bSNOOZED\b/;
+    }
+
     # Construct compact output matching historical templates
     my @out;
     my $first;
     my $lead = join(' ', grep { length($_) } ($ts, $tag, $alert_id, $status));
 
     if (length($assignee)) {
+        (my $asn_nick = $assignee) =~ s/^\@//;
         if ($status =~ /\b(?:ACKNOWLEDGED|RESOLVED)\b/) {
-            # Template: {id} {status} by {assignee} : {desc} [{extra}]
-            $first = join(' ', grep { length($_) } ($lead, "by $assignee :", $desc, @extra_fields));
+            if ($status =~ /\bRESOLVED\b/ && $desc =~ /^(?:[^\s:]+:\s+)?${FMT_RE}Resolved\s+(?:by|through)\b/i) {
+                $first = join(' ', grep { length($_) } ($lead, $desc, @extra_fields));
+            } else {
+                # Template: {id} {status} by {assignee} : {desc} [{extra}]
+                $first = join(' ', grep { length($_) } ($lead, "by $assignee :", $desc, @extra_fields));
+            }
+        } elsif ($status =~ /\bSNOOZED\b/ && $desc =~ /^(?:[^\s:]+:\s+)?${FMT_RE}(?:Snoozed\s+)?by\s+\@?\Q$asn_nick\E\b/i) {
+            $first = join(' ', grep { length($_) } ($lead, $desc, @extra_fields));
         } else {
             # Template: {id} {status} {desc} @ {assignee} [{extra}]
             my $asn_str = ($assignee =~ /^@/) ? $assignee : "@ $assignee";
@@ -835,6 +903,10 @@ sub _compact_format_card {
     }
     foreach my $l (@kept_lines) {
         push @out, "${bullet_pfx}${bar}$l";
+    }
+
+    if (length($reply_quote) && @out) {
+        $out[-1] .= " $reply_quote";
     }
 
     return @out;
@@ -992,7 +1064,7 @@ sub signal_message_public {
     my $is_messages_chan = (lc($target) eq '&messages' && lc($nick) eq lc("$bot_nick/$pagerduty_channel"));
     return unless ($is_pd_chan || $is_messages_chan);
 
-    my $status_pattern = qr/(?:🚨 TRIGGERED|🆗 ACKNOWLEDGED|(?:‼|‼️|!!) UNACKNOWLEDGED|📤 ESCALATED|📥 (?:RE)?ASSIGNED|💤 SNOOZED|✅ RESOLVED)/;
+    my $status_pattern = $STATUS_PAT;
 
     my $clean_msg = $msg;
     $clean_msg =~ s/\x03(?:\d{1,2}(?:,\d{1,2})?)?//g;
@@ -1170,12 +1242,10 @@ sub signal_message_public {
 
     # Presentation Layer (Buffer card if compact format enabled)
     if (Irssi::settings_get_bool('is_pd_bot_compact_format')) {
-        # Avoid re-buffering output that has already been compacted by another script or prior pass
-        my $id_pattern = qr/(?:P[A-Z0-9]{6}|Q[A-Z0-9]{13})/;
+        # Avoid re-buffering output already compacted by is-pd-bot-compact.pl (status before ID);
+        # ID-before-status lines (e.g. say_incident_rs_status) stay buffered so table blocks remain attached.
         my $is_already_compacted = ($clean_msg !~ /^\s*(?:$TS_PAT\s+)?(?:$TAG_PAT\s+)?(?:🮇|\||\xF0\x9F\xAE\x87)/
-            && ($clean_msg =~ /\b$id_pattern\s+$status_pattern/
-                || $clean_msg =~ /$status_pattern\s+$id_pattern\b/)
-            || $clean_msg =~ /(?:🮇|\|)\s*(?:➥|\xE2\x9E\xA5)\s*PagerDuty\s*\(/) ? 1 : 0;
+            && $clean_msg =~ /$STATUS_PAT\s+$PD_ID_PAT\b/) ? 1 : 0;
         return if $is_already_compacted;
 
         # Check block prefix at the valid anchor position
