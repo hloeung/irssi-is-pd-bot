@@ -505,13 +505,16 @@ my $URL_SEP_PAT = qr{
 my $PD_ID_PAT      = qr/(?:P[A-Z0-9]{6}|Q[A-Z0-9]{13})/;
 my $STATUS_PAT     = qr/(?:🚨 TRIGGERED|(?:🆗|🟠) ACKNOWLEDGED|(?:‼|‼️|!!) UNACKNOWLEDGED|📤 ESCALATED|📥 (?:RE)?ASSIGNED|💤 SNOOZED|✅ RESOLVED)/;
 my $COLOR_OPEN_RE  = qr/(?:\x03\d{1,2}(?:,\d{1,2})?|\x04[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)+/;
+# Matches a trailing matterircd reply quote with optional IRC formatting; requires balanced
+# parentheses (plus up to 5 unclosed '(' from truncated previews) so mid-line "(re @...)"
+# text cannot match across into a trailing "(AlertName)" or URL parenthesis.
 my $REPLY_QUOTE_RE = qr{
-    (?:
-        \s+ ($FMT_RE)
+    (?|
+        \s+ ($FMT_RE) ()
         |
         ($COLOR_OPEN_RE) \s+ ($FMT_RE)
         |
-        ^ ($FMT_RE)
+        ^ ($FMT_RE) ()
     )
     (
         \(
@@ -520,7 +523,7 @@ my $REPLY_QUOTE_RE = qr{
         $FMT_RE
         \@
         (?&RPAREN)
-        (?> \( (?&RPAREN) )*
+        (?> \( (?&RPAREN) ){0,5}
         \)
         $FMT_RE
     )
@@ -645,7 +648,7 @@ sub _compact_format_card {
         my $m = $main;
         $m =~ s/$SPACE_RE/ /g;
         if ($m =~ s/$REPLY_QUOTE_RE//) {
-            $reply_quote = ($1 // $2 // $4 // '') . ($3 // '') . $5;
+            $reply_quote = $1 . $2 . $3;
         }
 
         # Extract replay timestamp ([YYYY-MM-DD HH:MM], [H:MM], or H:MM>)
@@ -722,7 +725,7 @@ sub _compact_format_card {
 
         # Extract trailing thread reply quote (preserving IRC color codes) before table/link parsing
         if ($content =~ s/$REPLY_QUOTE_RE//) {
-            $reply_quote = ($1 // $2 // $4 // '') . ($3 // '') . $5;
+            $reply_quote = $1 . $2 . $3;
             $content =~ s/\s+$//;
         }
         next if $content eq '';
@@ -854,7 +857,7 @@ sub _compact_format_card {
     if ($saw_table && length($desc) && length($alert_id) && length($status)) {
         my $raw_aid = _clean_text($alert_id);
         $desc =~ s/^((?:[^\s:]+:\s+)?)$FMT_RE\Q$raw_aid\E$FMT_RE\s+$FMT_RE$STATUS_PAT$FMT_RE\s*/$1/;
-        $desc =~ s/^((?:[^\s:]+:\s+)?$FMT_RE)Snoozed\s+/$1/i if $status =~ /\bSNOOZED\b/;
+        $desc =~ s/^($FMT_RE)Snoozed\s+/$1/i if $status =~ /\bSNOOZED\b/;
     }
 
     # Construct compact output matching historical templates
@@ -871,7 +874,7 @@ sub _compact_format_card {
                 # Template: {id} {status} by {assignee} : {desc} [{extra}]
                 $first = join(' ', grep { length($_) } ($lead, "by $assignee :", $desc, @extra_fields));
             }
-        } elsif ($status =~ /\bSNOOZED\b/ && $desc =~ /^(?:[^\s:]+:\s+)?${FMT_RE}by\s+\@?\Q$asn_nick\E\b/i) {
+        } elsif ($status =~ /\bSNOOZED\b/ && $desc =~ /^(?:[^\s:]+:\s+)?${FMT_RE}(?:Snoozed\s+)?by\s+\@?\Q$asn_nick\E\b/i) {
             $first = join(' ', grep { length($_) } ($lead, $desc, @extra_fields));
         } else {
             # Template: {id} {status} {desc} @ {assignee} [{extra}]
