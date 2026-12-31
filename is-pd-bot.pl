@@ -1,6 +1,8 @@
 use strict;
 use warnings;
 
+use Time::HiRes ();
+
 require Irssi::TextUI;
 require Irssi;
 
@@ -30,11 +32,35 @@ Irssi::settings_add_bool('is_pd_bot', 'is_pd_bot_compact_format', 0);
 Irssi::settings_add_int('is_pd_bot', 'is_pd_bot_compact_timeout', 500);
 
 
+# Cached settings & derived values
+my $CHATNETS_RAW;
+my %CHATNETS;
+my $PD_CHANNEL;
+my $PD_CHANNEL_LC;
+my $BOT_NICK;
+my $BOT_NICK_LC;
+my $BOT_NICK_PREFIX;
+my $BOT_MESSAGES_NICK_LC;
+my $PD_CACHE_SIZE;
+my $SHORT_THREAD_LEN;
+my $REJOIN_URLS;
+my $REJOIN_TIMEOUT;
+my $COMPACT_FORMAT;
+my $COMPACT_TIMEOUT;
+my $BOT_QUOTE_RE1;
+my $BOT_QUOTE_RE2;
+
 sub get_pagerduty_cache_size {
-    my $legacy = Irssi::settings_get_int('pagerduty_cache_size');
-    return $legacy if defined($legacy) && $legacy > 0;
-    my $new    = Irssi::settings_get_int('is_pd_bot_pagerduty_cache_size');
-    return (defined($new) && $new > 0) ? $new : 20;
+    if (!defined $PD_CACHE_SIZE) {
+        my $legacy = Irssi::settings_get_int('pagerduty_cache_size');
+        if (defined($legacy) && $legacy > 0) {
+            $PD_CACHE_SIZE = $legacy;
+        } else {
+            my $new = Irssi::settings_get_int('is_pd_bot_pagerduty_cache_size');
+            $PD_CACHE_SIZE = (defined($new) && $new > 0) ? $new : 20;
+        }
+    }
+    return $PD_CACHE_SIZE;
 }
 
 # Migrate legacy setting if customized
@@ -46,11 +72,14 @@ if ($legacy_cache_size > 0) {
     Irssi::settings_set_int('pagerduty_cache_size', -1);
 }
 
-# Cached chatnet check (from matterircd_complete.pl)
-my $CHATNETS_RAW;
-my %CHATNETS;
-my $PD_CHANNEL;
-my $BOT_NICK;
+sub _ensure_bot_nick {
+    if (!defined $BOT_NICK) {
+        $BOT_NICK        = Irssi::settings_get_str('is_pd_bot_nick');
+        $BOT_NICK        = 'is-pd-bot' unless defined $BOT_NICK;
+        $BOT_NICK_LC     = lc($BOT_NICK);
+        $BOT_NICK_PREFIX = "$BOT_NICK_LC/";
+    }
+}
 
 sub get_pagerduty_url {
     if (!defined $pd_url) {
@@ -65,9 +94,45 @@ sub get_pagerduty_url {
 sub get_pagerduty_channel {
     if (!defined $PD_CHANNEL) {
         $PD_CHANNEL = Irssi::settings_get_str('is_pd_bot_pagerduty_channel');
+        $PD_CHANNEL = 'is-pagerduty' unless defined $PD_CHANNEL;
         $PD_CHANNEL = "#$PD_CHANNEL" unless $PD_CHANNEL =~ /^#/;
+        $PD_CHANNEL_LC = lc($PD_CHANNEL);
     }
     return $PD_CHANNEL;
+}
+
+sub _ensure_bot_quote_res {
+    if (!defined $BOT_QUOTE_RE1) {
+        _ensure_bot_nick();
+        my $pd_chan   = get_pagerduty_channel();
+        my $bot_quote = qr/\Q${BOT_NICK}\E(?:\/\Q${pd_chan}\E)?/;
+        $BOT_QUOTE_RE1 = qr/\(re (?>[^()]|(?<paren>\((?>[^()]|(?&paren))*\)))*?\@$bot_quote: (?>[^()]|(?&paren))*\)/;
+        $BOT_QUOTE_RE2 = qr/\(re [^)]*?\@$bot_quote: .*?\)/;
+    }
+}
+
+sub get_rejoin_urls {
+    return $REJOIN_URLS //= (Irssi::settings_get_bool('is_pd_bot_rejoin_urls') ? 1 : 0);
+}
+
+sub get_rejoin_timeout {
+    if (!defined $REJOIN_TIMEOUT) {
+        my $ms = Irssi::settings_get_int('is_pd_bot_rejoin_timeout');
+        $REJOIN_TIMEOUT = ($ms && $ms > 0) ? $ms : 500;
+    }
+    return $REJOIN_TIMEOUT;
+}
+
+sub get_compact_format {
+    return $COMPACT_FORMAT //= (Irssi::settings_get_bool('is_pd_bot_compact_format') ? 1 : 0);
+}
+
+sub get_compact_timeout {
+    if (!defined $COMPACT_TIMEOUT) {
+        my $ms = Irssi::settings_get_int('is_pd_bot_compact_timeout');
+        $COMPACT_TIMEOUT = ($ms && $ms > 0) ? $ms : 500;
+    }
+    return $COMPACT_TIMEOUT;
 }
 
 sub chatnet_enabled {
@@ -88,8 +153,16 @@ sub chatnet_enabled {
     return exists $CHATNETS{lc($server_or_chatnet)};
 }
 
-Irssi::signal_add('setup changed', sub { $CHATNETS_RAW = $PD_CHANNEL = $BOT_NICK = $pd_url = undef; });
-Irssi::signal_add('setup reread',  sub { $CHATNETS_RAW = $PD_CHANNEL = $BOT_NICK = $pd_url = undef; });
+sub _reset_settings_cache {
+    $CHATNETS_RAW = $PD_CHANNEL = $PD_CHANNEL_LC = $BOT_NICK = $BOT_NICK_LC
+        = $BOT_NICK_PREFIX = $BOT_MESSAGES_NICK_LC = $pd_url
+        = $PD_CACHE_SIZE = $SHORT_THREAD_LEN
+        = $REJOIN_URLS = $REJOIN_TIMEOUT
+        = $COMPACT_FORMAT = $COMPACT_TIMEOUT
+        = $BOT_QUOTE_RE1 = $BOT_QUOTE_RE2 = undef;
+}
+Irssi::signal_add('setup changed', '_reset_settings_cache');
+Irssi::signal_add('setup reread',  '_reset_settings_cache');
 
 sub _wi_print {
     my ($wi, $msg) = @_;
@@ -100,10 +173,13 @@ sub _wi_print {
     }
 }
 
+my @FALLBACK_THREAD_COLORS = qw(03 04 06 07 09 10 11 12 13);
+
 sub resolve_thread_id {
     my ($target, $id) = @_;
     return $id unless defined $id && length $id;
-    $id =~ s/(?:…|\.\.\.)$//;
+    $id =~ s/(?:…|\.\.\.)\z//;
+    return $id if is_canonical_tid($id);
     my $resolver = defined &Irssi::Script::matterircd_complete::msgthreadid_find
         ? \&Irssi::Script::matterircd_complete::msgthreadid_find
         : defined &Irssi::Script::Matterircd_Tab_Auto_Complete::msgthreadid_find
@@ -131,24 +207,31 @@ sub thread_color {
         return $color if defined $color && length $color;
     }
     # Fallback deterministic mIRC color if matterircd_complete is unavailable
-    my @colors = qw(03 04 06 07 09 10 11 12 13);
+    my $lc_id = lc($id);
     my $n = 0;
-    $n = ($n * 31 + ord($_)) % scalar(@colors) for split //, lc($id);
-    return "\x03" . $colors[$n];
+    my $num_colors = scalar(@FALLBACK_THREAD_COLORS);
+    for (my $i = 0; $i < length($lc_id); $i++) {
+        $n = ($n * 31 + ord(substr($lc_id, $i, 1))) % $num_colors;
+    }
+    return "\x03" . $FALLBACK_THREAD_COLORS[$n];
 }
 
 sub get_short_thread_len {
-    my $len = Irssi::settings_get_int('matterircd_complete_message_thread_id_min')
-        || Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
-    return ($len && $len > 0) ? $len : 5;
+    if (!defined $SHORT_THREAD_LEN) {
+        my $len = Irssi::settings_get_int('matterircd_complete_message_thread_id_min')
+            || Irssi::settings_get_int('matterircd_complete_shorten_message_thread_id');
+        $SHORT_THREAD_LEN = ($len && $len > 0) ? $len : 5;
+    }
+    return $SHORT_THREAD_LEN;
 }
 
 sub short_thread_id {
-    my ($id) = @_;
+    my ($id, $len) = @_;
     return $id unless defined $id && length $id;
-    my $len = get_short_thread_len();
-    my $thread_m_style = ($id =~ /^[0-9a-f]{3}$/) ? 1 : 0;
-    if (($len < 25) && ($thread_m_style != 1) && (length($id) > $len)) {
+    $len //= get_short_thread_len();
+    my $id_len = length($id);
+    my $thread_m_style = ($id_len == 3 && $id =~ /\A[0-9a-f]{3}\z/) ? 1 : 0;
+    if (($len < 25) && ($thread_m_style != 1) && ($id_len > $len)) {
         return substr($id, 0, $len) . '…';
     }
     return $id;
@@ -162,10 +245,21 @@ my %THREAD_PD_MAP;
 my %THREAD_PD_ORDER;
 my %PD_STATUS;
 
+sub _in_array {
+    my ($arr, $val) = @_;
+    return 0 unless $arr;
+    for my $item (@$arr) {
+        return 1 if $item eq $val;
+    }
+    return 0;
+}
+
 sub is_canonical_tid {
     my ($tid) = @_;
-    return 0 unless defined $tid && length $tid;
-    return ($tid =~ /^[0-9a-z]{26}$/ || $tid =~ /^\$[0-9A-Za-z\-_\.]{43}$/) ? 1 : 0;
+    return 0 unless defined $tid;
+    my $len = length($tid);
+    return ($len == 26 && $tid =~ /\A[0-9a-z]{26}\z/)
+        || ($len == 44 && $tid =~ /\A\$[0-9A-Za-z\-_\.]{43}\z/) ? 1 : 0;
 }
 
 sub is_pd_id_mapped {
@@ -180,8 +274,10 @@ sub is_pd_id_mapped {
 sub pd_cache_matches_filter {
     my ($server_tag, $pd_id, $filter) = @_;
     return 1 unless defined($filter) && length($filter);
-    my $status = $PD_STATUS{$server_tag}{$pd_id} // '';
-    return index(lc($pd_id), lc($filter)) >= 0 || index(lc($status), lc($filter)) >= 0;
+    my $filter_lc = lc($filter);
+    return 1 if index(lc($pd_id), $filter_lc) >= 0;
+    my $status = (exists $PD_STATUS{$server_tag}) ? ($PD_STATUS{$server_tag}{$pd_id} // '') : '';
+    return index(lc($status), $filter_lc) >= 0;
 }
 
 sub is_thread_alias {
@@ -191,12 +287,14 @@ sub is_thread_alias {
     if (index($tid1, $tid2) == 0 || index($tid2, $tid1) == 0) {
         my $short = (length($tid1) < length($tid2)) ? $tid1 : $tid2;
 
-        if ($server_tag && exists $THREAD_PD_MAP{$server_tag}) {
-            my @matches = grep {
-                index($_, $short) == 0 || index($short, $_) == 0
-            } keys %{$THREAD_PD_MAP{$server_tag}};
-            my %unique_pds = map { $THREAD_PD_MAP{$server_tag}{$_} => 1 } @matches;
-            return 0 if keys %unique_pds > 1;
+        if ($server_tag && (my $map = $THREAD_PD_MAP{$server_tag})) {
+            my $seen_pd;
+            for my $k (keys %$map) {
+                next unless index($k, $short) == 0 || index($short, $k) == 0;
+                my $v = $map->{$k};
+                return 0 if defined $seen_pd && $seen_pd ne $v;
+                $seen_pd = $v;
+            }
         }
         return 1;
     }
@@ -206,58 +304,60 @@ sub is_thread_alias {
 sub find_thread_pd_id {
     my ($server_tag, $target_tid) = @_;
     return undef unless $server_tag && defined($target_tid) && length($target_tid);
-    return undef unless exists $THREAD_PD_MAP{$server_tag};
+    my $map = $THREAD_PD_MAP{$server_tag} or return undef;
 
     # Exact match on stored key (full/canonical or existing)
-    if (exists $THREAD_PD_MAP{$server_tag}{$target_tid}) {
-        return $THREAD_PD_MAP{$server_tag}{$target_tid};
+    if (exists $map->{$target_tid}) {
+        return $map->{$target_tid};
     }
 
     # If target_tid is already canonical, do not prefix-match other threads
     return undef if is_canonical_tid($target_tid);
 
     # Unresolved short ID fallback: prefix match against stored full keys
-    my @matches = grep {
-        index($_, $target_tid) == 0
-    } keys %{$THREAD_PD_MAP{$server_tag}};
-
-    my %unique_pds = map { $THREAD_PD_MAP{$server_tag}{$_} => 1 } @matches;
-    my @pds = keys %unique_pds;
-
-    return (@pds == 1) ? $pds[0] : undef;
+    my $found_pd;
+    for my $k (keys %$map) {
+        next unless index($k, $target_tid) == 0;
+        my $v = $map->{$k};
+        return undef if defined $found_pd && $found_pd ne $v;
+        $found_pd = $v;
+    }
+    return $found_pd;
 }
 
 sub set_thread_pd_map {
     my ($server_tag, $tid, $pd_id) = @_;
     return unless $server_tag && $tid && $pd_id;
-    my $prev_pd_id = $THREAD_PD_MAP{$server_tag}{$tid};
+    my $map   = ($THREAD_PD_MAP{$server_tag}   //= {});
+    my $order = ($THREAD_PD_ORDER{$server_tag} //= []);
+    my $prev_pd_id = $map->{$tid};
+
+    # Fast path: mapping unchanged and already most-recently-used
+    if (defined $prev_pd_id && $prev_pd_id eq $pd_id && @$order && $order->[-1] eq $tid) {
+        return;
+    }
 
     # If tid is canonical, upgrade any unexpanded shorter prefix stored for this incident
-    if (is_canonical_tid($tid) && exists $THREAD_PD_MAP{$server_tag}) {
-        for my $k (keys %{$THREAD_PD_MAP{$server_tag}}) {
-            if ($k ne $tid && index($tid, $k) == 0 && $THREAD_PD_MAP{$server_tag}{$k} eq $pd_id) {
-                delete $THREAD_PD_MAP{$server_tag}{$k};
+    if (is_canonical_tid($tid)) {
+        for my $k (keys %$map) {
+            if ($k ne $tid && index($tid, $k) == 0 && $map->{$k} eq $pd_id) {
+                delete $map->{$k};
             }
         }
     }
-    @{$THREAD_PD_ORDER{$server_tag}} = grep {
-        exists $THREAD_PD_MAP{$server_tag}{$_}
-    } @{$THREAD_PD_ORDER{$server_tag} // []};
 
-    $THREAD_PD_MAP{$server_tag}{$tid} = $pd_id;
-    # Maintain LRU ordering
-    @{$THREAD_PD_ORDER{$server_tag}} = grep {
-        $_ ne $tid && exists $THREAD_PD_MAP{$server_tag}{$_}
-    } @{$THREAD_PD_ORDER{$server_tag} // []};
-    push(@{$THREAD_PD_ORDER{$server_tag}}, $tid);
-    if (@{$THREAD_PD_ORDER{$server_tag}} > 50) {
-        my $old_tid = shift(@{$THREAD_PD_ORDER{$server_tag}});
-        my $old_pd_id = delete $THREAD_PD_MAP{$server_tag}{$old_tid};
-        if ($old_pd_id && !(grep { $_ eq $old_pd_id } @{$PD_CACHE{$server_tag} // []}) && !is_pd_id_mapped($server_tag, $old_pd_id)) {
+    $map->{$tid} = $pd_id;
+    # Maintain LRU ordering (single pass also prunes any upgraded prefix keys)
+    @$order = grep { $_ ne $tid && exists $map->{$_} } @$order;
+    push(@$order, $tid);
+    if (@$order > 50) {
+        my $old_tid   = shift(@$order);
+        my $old_pd_id = delete $map->{$old_tid};
+        if ($old_pd_id && !_in_array($PD_CACHE{$server_tag}, $old_pd_id) && !is_pd_id_mapped($server_tag, $old_pd_id)) {
             delete $PD_STATUS{$server_tag}{$old_pd_id};
         }
     }
-    if ($prev_pd_id && $prev_pd_id ne $pd_id && !(grep { $_ eq $prev_pd_id } @{$PD_CACHE{$server_tag} // []}) && !is_pd_id_mapped($server_tag, $prev_pd_id)) {
+    if ($prev_pd_id && $prev_pd_id ne $pd_id && !_in_array($PD_CACHE{$server_tag}, $prev_pd_id) && !is_pd_id_mapped($server_tag, $prev_pd_id)) {
         delete $PD_STATUS{$server_tag}{$prev_pd_id};
     }
 }
@@ -323,6 +423,15 @@ sub cmd_pagerduty_cache_dump_active {
 
         my $short_len = get_short_thread_len();
         my $unmapped_prefix = '—' . (' ' x ($short_len + 5));
+        my $base_url = get_pagerduty_url();
+
+        my %pd_to_tid;
+        if ($server_tag && (my $map = $THREAD_PD_MAP{$server_tag})) {
+            for my $t (@{$THREAD_PD_ORDER{$server_tag} // []}) {
+                my $mapped_pd = $map->{$t};
+                $pd_to_tid{$mapped_pd} = $t if defined $mapped_pd;
+            }
+        }
 
         _wi_print($wi, 'Active PagerDuty incidents:');
         foreach my $pd_id (@items) {
@@ -334,17 +443,14 @@ sub cmd_pagerduty_cache_dump_active {
                 $status_str = " ($st)$pad";
             }
             my $thread_prefix = $unmapped_prefix;
-            if ($server_tag && exists $THREAD_PD_MAP{$server_tag}) {
-                my ($t) = grep { $THREAD_PD_MAP{$server_tag}{$_} eq $pd_id } reverse @{$THREAD_PD_ORDER{$server_tag} // []};
-                if ($t) {
-                    my $col = thread_color($t);
-                    my $short_t = short_thread_id($t);
-                    my $pad = ($short_len + 1) - length($short_t);
-                    my $pad_str = ' ' x ($pad > 0 ? $pad : 0);
-                    $thread_prefix = "${col}[${short_t}]\x0f$pad_str ➜ ";
-                }
+            if (defined(my $t = $pd_to_tid{$pd_id})) {
+                my $col = thread_color($t);
+                my $short_t = short_thread_id($t, $short_len);
+                my $pad = ($short_len + 1) - length($short_t);
+                my $pad_str = ' ' x ($pad > 0 ? $pad : 0);
+                $thread_prefix = "${col}[${short_t}]\x0f$pad_str ➜ ";
             }
-            _wi_print($wi, "${thread_prefix}$pd_id$status_str ➜ " . get_pagerduty_url() . $pd_id);
+            _wi_print($wi, "${thread_prefix}$pd_id$status_str ➜ ${base_url}$pd_id");
         }
     }
 };
@@ -371,28 +477,35 @@ sub cmd_pagerduty_cache_clear {
             || index(lc($PD_STATUS{$server_tag}{$_} // ''), lc($filter)) >= 0
     } keys %pd_ids;
 
+    my %removed = map { $_ => 1 } @removed;
+
     my $pending_tid_pd_id = defined($PENDING_TID{$server_tag})
         ? find_thread_pd_id($server_tag, $PENDING_TID{$server_tag}) : undef;
     if ($clear_all
-        || (defined($PENDING_PD_ID{$server_tag})
-            && grep { $_ eq $PENDING_PD_ID{$server_tag} } @removed)
-        || (defined($pending_tid_pd_id)
-            && grep { $_ eq $pending_tid_pd_id } @removed)) {
+        || (defined($PENDING_PD_ID{$server_tag}) && exists $removed{$PENDING_PD_ID{$server_tag}})
+        || (defined($pending_tid_pd_id) && exists $removed{$pending_tid_pd_id})) {
         delete $PENDING_PD_ID{$server_tag};
         delete $PENDING_TID{$server_tag};
         delete $PENDING_SINCE{$server_tag};
     }
 
-    for my $pd_id (@removed) {
-        @{$PD_CACHE{$server_tag}} = grep { $_ ne $pd_id } @{$PD_CACHE{$server_tag} // []};
-        for my $tid (keys %{$THREAD_PD_MAP{$server_tag} // {}}) {
-            delete $THREAD_PD_MAP{$server_tag}{$tid} if $THREAD_PD_MAP{$server_tag}{$tid} eq $pd_id;
+    if (@removed) {
+        if (my $cache = $PD_CACHE{$server_tag}) {
+            @$cache = grep { !exists $removed{$_} } @$cache;
         }
-        delete $PD_STATUS{$server_tag}{$pd_id};
+        if (my $map = $THREAD_PD_MAP{$server_tag}) {
+            for my $tid (keys %$map) {
+                delete $map->{$tid} if exists $removed{$map->{$tid}};
+            }
+        }
+        if (my $statuses = $PD_STATUS{$server_tag}) {
+            delete @$statuses{@removed};
+        }
     }
-    @{$THREAD_PD_ORDER{$server_tag}} = grep {
-        exists $THREAD_PD_MAP{$server_tag}{$_}
-    } @{$THREAD_PD_ORDER{$server_tag} // []};
+    if (my $order = $THREAD_PD_ORDER{$server_tag}) {
+        my $map = $THREAD_PD_MAP{$server_tag} // {};
+        @$order = grep { exists $map->{$_} } @$order;
+    }
     $PD_CACHE_INDEX{$server_tag} = 0;
 
     _wi_print($wi, @removed ? 'Cleared ' . scalar(@removed) . ' PagerDuty incident(s).' : 'No cached PagerDuty incidents matched.');
@@ -406,45 +519,65 @@ our $REJOINING = 0;
 my %COMPACT_BUFFER;
 our $COMPACT_EMITTING = 0;
 
+# Keep alternation flat so Perl compiles a fast TRIE instead of backtracking
 my $SPACE_RE = qr/(?:\xc2\xa0|\x{a0}|\xe2\x80[\x80-\x8b]|\xe2\x80\xaf|\xe2\x81\x9f|\xe2\xa0\x80|\xe3\x80\x80|\xe3\x85\xa4)/;
+
+sub _strip_irc_fmt {
+    my ($s) = @_;
+    return '' unless defined $s;
+    $s =~ s/\x03(?:\d{1,2}(?:,\d{1,2})?)?//g if index($s, "\x03") >= 0;
+    $s =~ s/\x04(?:[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)?//g if index($s, "\x04") >= 0;
+    $s =~ tr/\x02\x0f\x11\x16\x1d\x1e\x1f//d;
+    return $s;
+}
 
 # Normalizes multi-byte Unicode spaces (NBSP, Braille blank, Hangul filler, etc.)
 sub _clean_text {
     my ($s) = @_;
     return '' unless defined $s;
     $s =~ s/$SPACE_RE/ /g;
-    $s =~ s/\x03(?:\d{1,2}(?:,\d{1,2})?)?//g;
-    $s =~ s/\x04(?:[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)?//g;
-    $s =~ s/[\x02\x0f\x11\x16\x1d\x1e\x1f]//g;
-    return $s;
+    return _strip_irc_fmt($s);
 }
 
-my $FMT_BYTE     = qr/(?:[\x02\x0f\x11\x16\x1d\x1e\x1f]|\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04(?:[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)?)/;
-my $FMT_RE       = qr/$FMT_BYTE*/;
-my $TS_PAT       = qr/(?:\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?\]|\[\d{1,2}:\d{2}(?::\d{2})?\]|\d{1,2}:\d{2}(?::\d{2})?>)/;
-my $TID_TOKEN    = qr/(?:(?:->|↪)?\@\@(?:[0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})(?:…|\.\.\.)?|(?:->|↪)(?:[0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})(?:…|\.\.\.)?|(?:[0-9a-f]{3}|[0-9a-z]{26}|\$[0-9A-Za-z\-_\.]{43}|[0-9a-z]{1,25}(?:…|\.\.\.)))/;
-my $TAG_PAT      = qr/\[$FMT_RE$TID_TOKEN$FMT_RE(?:,(?:$FMT_BYTE|\s)*$TID_TOKEN$FMT_RE)*\]/;
-my $BLOCK_PREFIX = qr/^\s*(?:$FMT_RE$TS_PAT$FMT_RE\s+)?(?:$FMT_RE$TAG_PAT$FMT_RE\s+)?$FMT_RE\s*(?:🮇|\||\xF0\x9F\xAE\x87)/;
+my $FMT_BYTE       = qr/(?:[\x02\x0f\x11\x16\x1d\x1e\x1f]|\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04(?:[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)?)/;
+my $FMT_RE         = qr/$FMT_BYTE*/;
+my $TS_PAT         = qr/(?:\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?\]|\[\d{1,2}:\d{2}(?::\d{2})?\]|\d{1,2}:\d{2}(?::\d{2})?>)/;
+my $TID_TOKEN      = qr/(?:(?:->|↪)?\@\@(?:[0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})(?:…|\.\.\.)?|(?:->|↪)(?:[0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})(?:…|\.\.\.)?|(?:[0-9a-f]{3}|[0-9a-z]{26}|\$[0-9A-Za-z\-_\.]{43}|[0-9a-z]{1,25}(?:…|\.\.\.)))/;
+my $TAG_PAT        = qr/\[$FMT_RE$TID_TOKEN$FMT_RE(?:,(?:$FMT_BYTE|\s)*$TID_TOKEN$FMT_RE)*\]/;
+my $CLEAN_TAG_PAT  = qr/\[$TID_TOKEN(?:,\s*$TID_TOKEN)*\]/;
+my $BLOCK_PREFIX   = qr/^\s*(?:$FMT_RE$TS_PAT$FMT_RE\s+)?(?:$FMT_RE$TAG_PAT$FMT_RE\s+)?$FMT_RE\s*(?:🮇|\|)/;
+my $CLEAN_BLOCK_PREFIX = qr/^\s*(?:$TS_PAT\s+)?(?:$CLEAN_TAG_PAT\s+)?(?:🮇|\|)/;
+
+# Precompiled composite prefix/stripping patterns (avoids runtime regex recompilation)
+my $LEAD_TS_RE          = qr/^\s*$TS_PAT\s*/;
+my $LEAD_TS_FMT_RE      = qr/^\s*($FMT_RE$TS_PAT$FMT_RE)\s*/;
+my $LEAD_TAG_FMT_RE     = qr/^\s*($FMT_RE$TAG_PAT$FMT_RE)\s*/;
+my $LEAD_BAR_CAPTURE_RE = qr/^\s*($FMT_RE\s*(?:🮇|\|)\s*(?:\x0f|\x03)?)/;
+my $STRIP_TS_FMT_RE     = qr/^\s*$FMT_RE$TS_PAT$FMT_RE\s*/;
+my $STRIP_TAG_FMT_RE    = qr/^$FMT_RE$TAG_PAT$FMT_RE\s*/;
+my $STRIP_BAR_FMT_RE    = qr/^$FMT_RE(?:🮇|\|)$FMT_RE\s*/;
 
 # Distinguishes genuine bot post boundaries from bracketed/bullet prose continuations
-my $INCOMPLETE_TAG   = qr/\[(?:(?:->|↪)(?:\@\@)?|\@\@)[^\]]*/;
-my $LOG_ALERT_HEADER = qr/\[(?:FIRING|RESOLVED|WARNING|ERROR|INFO|DEBUG|CRITICAL|ALERT|OK|CRIT|WARN)(?::|\s|\])/i;
-my $NEW_MSG_BOUNDARY = qr/^\s*(?:$TAG_PAT|$INCOMPLETE_TAG|$LOG_ALERT_HEADER|(?:\xF0\x9F\xAE\x87|🮇|\|)|(?:➥|\xE2\x9E\xA5)\s)/;
+my $INCOMPLETE_TAG      = qr/\[(?:(?:->|↪)(?:\@\@)?|\@\@)[^\]]*/;
+my $LOG_ALERT_HEADER    = qr/\[(?:FIRING|RESOLVED|WARNING|ERROR|INFO|DEBUG|CRITICAL|ALERT|OK|CRIT|WARN)(?::|\s|\])/i;
+my $NEW_MSG_BOUNDARY    = qr/^\s*(?:$CLEAN_TAG_PAT|$INCOMPLETE_TAG|$LOG_ALERT_HEADER|🮇|\||➥\s)/;
+my $INCOMPLETE_TAG_LINE_RE = qr/^\s*(?:$TS_PAT\s+)?\[(?:(?:->|↪)(?:\@\@)?|\@\@)[^\]]*\z/;
+my $INCOMPLETE_TAG_FMT_RE  = qr/^\s*(?:$FMT_RE$TS_PAT$FMT_RE\s+)?$FMT_RE\[$FMT_RE(?:(?:->|↪)(?:\@\@)?|\@\@)[^\]]*\z/;
+my $ACTION_OPEN_RE1     = qr/(?:🮇|\|)\s*➥\s+[A-Za-z][^()]*\z/;
+my $ACTION_OPEN_RE2     = qr/(?:🮇|\|)\s*[-*]\s+(?:View|Playbook|Source|Action|Silence)[^()]*\z/i;
+my $CARD_CTX_RE         = qr/^\s*(?:$TS_PAT\s+)?(?:$CLEAN_TAG_PAT|\[(?i:FIRING|RESOLVED)(?::\d+)?\])/;
+my $BARE_URL_END_RE     = qr/(?<!\S)https?:\/\/\S+\z/;
 
-# Matches an unclosed wrapped URL (allowing balanced or unfinished internal parens)
-# or an unclosed opening parenthesis before a URL
-my $UNCLOSED_URL_PAT = qr{
-    (?:
-        \( https?://
-        (?>
-            [^()]+
-            |
-            \( (?> (?&UNC) \)? )
-        )*
-        \z
+# Matches an unclosed wrapped URL (allowing balanced or unfinished internal parens);
+# kept separate from \(\s*\z so Perl can fast-scan for the literal "(http" prefix.
+my $UNCLOSED_HTTP_URL_PAT = qr{
+    \( https?://
+    (?>
+        [^()]+
         |
-        \(\s*\z
-    )
+        \( (?> (?&UNC) \)? )
+    )*
+    \z
     (?(DEFINE)
         (?<UNC>
             (?>
@@ -476,34 +609,18 @@ my $UNCLOSED_PAREN_PAT = qr{
     )
 }x;
 
-# Matches an unclosed wrapped URL, open paren, or bare URL when selecting a join separator
-my $URL_SEP_PAT = qr{
-    (?:
-        \( https?://
-        (?>
-            [^()]+
-            |
-            \( (?> (?&UNC) \)? )
-        )*
-        \z
-        |
-        \(\s*\z
-        |
-        (?<!\S)https?://\S+\z
-    )
-    (?(DEFINE)
-        (?<UNC>
-            (?>
-                [^()]+
-                |
-                \( (?> (?&UNC) \)? )
-            )*
-        )
-    )
-}x;
-
-my $PD_ID_PAT      = qr/(?:P[A-Z0-9]{6}|Q[A-Z0-9]{13})/;
-my $STATUS_PAT     = qr/(?:🚨 TRIGGERED|(?:🆗|🟠) ACKNOWLEDGED|(?:‼|‼️|!!) UNACKNOWLEDGED|📤 ESCALATED|📥 (?:RE)?ASSIGNED|💤 SNOOZED|✅ RESOLVED)/;
+my $PD_ID_PAT               = qr/(?:P[A-Z0-9]{6}|Q[A-Z0-9]{13})/;
+my $STATUS_PAT              = qr/(?:🚨 TRIGGERED|(?:🆗|🟠) ACKNOWLEDGED|(?:‼|‼️|!!) UNACKNOWLEDGED|📤 ESCALATED|📥 (?:RE)?ASSIGNED|💤 SNOOZED|✅ RESOLVED)/;
+my $URL_PD_ID_RE            = qr{incidents/($PD_ID_PAT)\b};
+my $TABLE_PD_ID_RE          = qr/\A(?:🮇|\|)\s*($PD_ID_PAT)\b/;
+my $THREAD_PD_ID_RE         = qr/\A($PD_ID_PAT)\b/;
+my $STATUS_CAPTURE_RE       = qr/($STATUS_PAT)/;
+my $STATUS_PD_ID_RE         = qr/($PD_ID_PAT)\s+.*?($STATUS_PAT)/;
+my $ID_BEFORE_STATUS_RE     = qr/\b$PD_ID_PAT\s+$STATUS_PAT/;
+my $STATUS_BEFORE_ID_RE     = qr/$STATUS_PAT\s+$PD_ID_PAT\b/;
+my $COMPACT_PD_LINK_RE      = qr/(?:🮇|\|)\s*➥\s*PagerDuty\s*\(/;
+my $DESC_SNOOZED_PREFIX_RE  = qr/^($FMT_RE)Snoozed\s+/i;
+my $DESC_RESOLVED_PREFIX_RE = qr/^(?:[^\s:]+:\s+)?${FMT_RE}Resolved\s+(?:by|through)\b/i;
 my $COLOR_OPEN_RE  = qr/(?:\x03\d{1,2}(?:,\d{1,2})?|\x04[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)+/;
 # Matches a trailing matterircd reply quote with optional IRC formatting; requires balanced
 # parentheses (plus up to 5 unclosed '(' from truncated previews) so mid-line "(re @...)"
@@ -568,38 +685,88 @@ my $ACTION_LINK_RE = qr{
     )
 }x;
 
+sub _has_unclosed_url {
+    my ($t) = @_;
+    return 0 if index($t, '(') < 0;
+    return (index($t, '(http') >= 0 && $t =~ $UNCLOSED_HTTP_URL_PAT) || $t =~ /\(\s*\z/;
+}
+
+sub _needs_no_join_sep {
+    my ($clean_prev) = @_;
+    return _has_unclosed_url($clean_prev)
+        || (index($clean_prev, '://') >= 0 && $clean_prev =~ $BARE_URL_END_RE);
+}
+
+sub _extract_tid_from_leading {
+    my ($leading, $target, $server_tag) = @_;
+    return undef unless length($leading) && substr($leading, 0, 1) eq '[';
+
+    my $tid;
+    if ($leading =~ /\A\[(?:->|↪)?\@\@([0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})/) {
+        $tid = $1;
+    } elsif ($leading =~ /\A\[(?:->|↪)([0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})(?:…|\.\.\.|\]|,)/) {
+        $tid = $1;
+    } elsif ($leading =~ /\A\[([0-9a-f]{3}|[0-9a-z]{26}|\$[0-9A-Za-z\-_\.]{1,43}|[0-9a-z]{1,25}(?:…|\.\.\.))\]/) {
+        $tid = $1;
+        $tid =~ s/(?:…|\.\.\.)\z//;
+    }
+    return undef unless defined $tid;
+
+    $tid = resolve_thread_id($target, $tid);
+
+    # Expand cached thread ID prefixes only when uniquely matching a canonical ID
+    my $map = defined($server_tag) ? $THREAD_PD_MAP{$server_tag} : undef;
+    if ($tid && !is_canonical_tid($tid) && $map && !exists $map->{$tid}) {
+        my $match;
+        for my $k (keys %$map) {
+            next unless index($k, $tid) == 0 && is_canonical_tid($k);
+            if (defined $match) {
+                $match = undef;
+                last;
+            }
+            $match = $k;
+        }
+        $tid = $match if defined $match;
+    }
+    return $tid;
+}
+
 sub _is_line_open {
-    my ($s, $latest) = @_;
-    my $t = _clean_text($s);
-    my $raw_frag = defined($latest) ? $latest : $s;
-    my $raw_len = do { use bytes; length($raw_frag // '') };
+    my ($s, $latest, $clean) = @_;
+    my $t = defined($clean) ? $clean : _clean_text($s);
 
     # Genuine unclosed URL wrapper
-    return 1 if $t =~ $UNCLOSED_URL_PAT;
+    return 1 if _has_unclosed_url($t);
 
     # Recognizable incomplete thread tag prefix (anchored at start of message)
-    return 1 if $t =~ /^\s*(?:$TS_PAT\s+)?\[(?:(?:->|↪)(?:\@\@)?|\@\@)[^\]]*$/;
+    return 1 if index($t, '[') >= 0 && $t =~ $INCOMPLETE_TAG_LINE_RE;
 
     # Preserves action bullet fragments that wrapped before the target URL
-    return 1 if $t =~ /(?:🮇|\|)\s*(?:➥|\xE2\x9E\xA5)\s+[A-Za-z][^()]*$/ && $t !~ /https?:\/\//;
-    return 1 if $t =~ /(?:🮇|\|)\s*[-*]\s+(?:View|Playbook|Source|Action|Silence)[^()]*$/i && $t !~ /https?:\/\//;
+    if (index($t, 'http://') < 0 && index($t, 'https://') < 0
+        && (index($t, '🮇') >= 0 || index($t, '|') >= 0)) {
+        return 1 if $t =~ $ACTION_OPEN_RE1;
+        return 1 if $t =~ $ACTION_OPEN_RE2;
+    }
+
+    my $raw_frag = defined($latest) ? $latest : $s;
+    my $raw_len = do { use bytes; length($raw_frag // '') };
+    return 0 if $raw_len < 350;
 
     # Long bare URLs split across IRC lines (checks accumulated text for URL, raw latest fragment for length)
-    return 1 if $raw_len >= 350 && $t =~ /(?:^|\s)https?:\/\/\S+$/;
+    return 1 if index($t, '://') >= 0 && $t =~ $BARE_URL_END_RE;
 
     # Long card prose with unclosed description parenthesis (restricted to recognized card headers)
-    my $is_card_ctx = ($t =~ /^\s*(?:$TS_PAT\s+)?(?:$TAG_PAT|\[(?:FIRING|RESOLVED)(?::\d+)?\])/i);
-    return 1 if $is_card_ctx && $raw_len >= 350 && $t =~ $UNCLOSED_PAREN_PAT;
+    return 1 if index($t, '(') >= 0 && $t =~ $UNCLOSED_PAREN_PAT && $t =~ $CARD_CTX_RE;
 
     return 0;
 }
 
 sub _join_messages {
     my ($prev, $curr) = @_;
+    return $prev . $curr if $prev =~ /\s\z/;
     my $clean_prev = _clean_text($prev);
-    my $sep = ($clean_prev =~ $URL_SEP_PAT
-            || $prev =~ m{^\s*(?:$FMT_RE$TS_PAT$FMT_RE\s+)?$FMT_RE\[$FMT_RE(?:(?:->|↪)(?:\@\@)?|\@\@)[^\]]*\z}
-            || $prev =~ /\s\z/) ? '' : ' ';
+    my $sep = (_needs_no_join_sep($clean_prev)
+            || (index($prev, '[') >= 0 && $prev =~ $INCOMPLETE_TAG_FMT_RE)) ? '' : ' ';
     return $prev . $sep . $curr;
 }
 
@@ -611,30 +778,12 @@ sub timer_rejoin_flush {
     Irssi::signal_emit('message public', $st->{server}, $st->{msg}, $st->{nick}, $st->{address}, $st->{target});
 }
 
-sub _format_thread_tag {
-    my ($tag) = @_;
-    return $tag unless defined $tag && length $tag;
-
-    # Shorten recognized @@<id> tokens
-    $tag =~ s/\@\@([0-9a-z]{26}|\$[0-9A-Za-z\-_\.]{43})/short_thread_id($1)/ge;
-
-    # Ensure arrow indicator ↪ is present inside brackets
-    $tag =~ s/^\[(?![->|↪])/\[↪/;
-
-    # Colorize using the primary thread ID if tag is not already color-coded
-    if ($tag !~ /\x03/ && $tag =~ /([0-9a-z]{1,26})/i) {
-        my $col = thread_color($1);
-        $tag = "${col}${tag}\x0f";
-    }
-    return $tag;
-}
-
 sub _compact_format_card {
     my ($lines) = @_;
     my ($main, @block_lines);
     foreach my $l (@$lines) {
         # Anchored prefix check prevents descriptions with '|' from matching
-        if ($l =~ $BLOCK_PREFIX) {
+        if ((index($l, '🮇') >= 0 || index($l, '|') >= 0) && $l =~ $BLOCK_PREFIX) {
             push @block_lines, $l;
         } elsif (!$main) {
             $main = $l;
@@ -647,65 +796,52 @@ sub _compact_format_card {
     if ($main) {
         my $m = $main;
         $m =~ s/$SPACE_RE/ /g;
-        if ($m =~ s/$REPLY_QUOTE_RE//) {
+        if (index($m, '@') >= 0 && index($m, '(') >= 0 && $m =~ s/$REPLY_QUOTE_RE//) {
             $reply_quote = $1 . $2 . $3;
         }
 
         # Extract replay timestamp ([YYYY-MM-DD HH:MM], [H:MM], or H:MM>)
-        if ($m =~ s/^\s*($FMT_RE$TS_PAT$FMT_RE)\s*//) {
+        if ($m =~ s/$LEAD_TS_FMT_RE//) {
             $ts = $1;
         }
 
         # Preserve the full thread token for downstream handlers
-        if ($m =~ s/^\s*($FMT_RE$TAG_PAT$FMT_RE)\s*//) {
+        if ($m =~ s/$LEAD_TAG_FMT_RE//) {
             $tag = $1;
         }
 
-        if ($m =~ s/\s*\((https?:\/\/[^\s()]+)\)\s*$//) {
+        if (index($m, '(') >= 0 && $m =~ s/\s*\((https?:\/\/[^\s()]+)\)\s*\z//) {
             $pd_url = $1;
         }
         $m =~ s/^\s+|\s+$//g;
         $desc = $m;
     }
 
-    # Extract prefix from the first block line when main line is unavailable or untagged
-    if ((!length($ts) || !length($tag)) && @block_lines) {
-        my $bl0 = $block_lines[0];
-        $bl0 =~ s/$SPACE_RE/ /g;
-        # Always strip block timestamp so subsequent tag extraction can match leading tag
-        if ($bl0 =~ s/^\s*($FMT_RE$TS_PAT$FMT_RE)\s*//) {
-            $ts = $1 unless length($ts);
-        }
-        if (!length($tag) && $bl0 =~ s/^\s*($FMT_RE$TAG_PAT$FMT_RE)\s*//) {
-            $tag = $1;
-        }
-    }
-
-    # Extract colored bar from the first block line (preserves red, yellow, green, or blue pipe/block)
+    # Single-pass parse of the first block line for bullet prefix, fallback ts/tag, and colored bar
     my $bar = "🮇 ";
-    if (@block_lines && $block_lines[0] =~ /^\s*(?:$FMT_RE$TS_PAT$FMT_RE\s+)?(?:$FMT_RE$TAG_PAT$FMT_RE\s+)?($FMT_RE\s*(?:🮇|\||\xF0\x9F\xAE\x87)\s*(?:\x0f|\x03)?)/) {
-        $bar = $1;
-        $bar =~ s/^\s+|\s+$//g;
-        $bar .= "\x0f" unless $bar =~ /\x0f$/;
-        $bar .= " ";
-    }
-
-    # Only include timestamp and thread tag on bullets if the attachment block lines originally had them
     my ($block_ts, $block_tag) = ('', '');
     if (@block_lines) {
         my $bl0 = $block_lines[0];
         $bl0 =~ s/$SPACE_RE/ /g;
-        if ($bl0 =~ s/^\s*($FMT_RE$TS_PAT$FMT_RE)\s*//) {
+        if ($bl0 =~ s/$LEAD_TS_FMT_RE//) {
             $block_ts = $1;
+            $ts = $block_ts unless length($ts);
         }
-        if ($bl0 =~ s/^\s*($FMT_RE$TAG_PAT$FMT_RE)\s*//) {
+        if ($bl0 =~ s/$LEAD_TAG_FMT_RE//) {
             $block_tag = $1;
+            $tag = $block_tag unless length($tag);
+        }
+        if ($bl0 =~ $LEAD_BAR_CAPTURE_RE) {
+            $bar = $1;
+            $bar =~ s/^\s+|\s+$//g;
+            $bar .= "\x0f" unless substr($bar, -1) eq "\x0f";
+            $bar .= " ";
         }
     }
 
     # Filter block lines: OMIT table header, table row, and Actions title.
     #    KEEP everything else and seamlessly stitch wrapped continuation lines!
-    my ($alert_id, $status, $assignee) = ('', '', '');
+    my ($alert_id, $raw_alert_id, $status, $assignee) = ('', '', '', '');
     my (@table_headers, @extra_fields);
     my $saw_table = 0;
     my $in_table_row = 0;
@@ -717,20 +853,20 @@ sub _compact_format_card {
         $content =~ s/$SPACE_RE/ /g;
 
         # Strip leading whitespace accepted by classifier before removing prefixes
-        $content =~ s/^\s*//;
-        $content =~ s/^$FMT_RE$TS_PAT$FMT_RE\s*//;
-        $content =~ s/^$FMT_RE$TAG_PAT$FMT_RE\s*//;
-        $content =~ s/^$FMT_RE(?:\xF0\x9F\xAE\x87|🮇|\|)$FMT_RE\s*//;
+        $content =~ s/^\s+//;
+        $content =~ s/$STRIP_TS_FMT_RE//;
+        $content =~ s/$STRIP_TAG_FMT_RE//;
+        $content =~ s/$STRIP_BAR_FMT_RE//;
         $content =~ s/^\s+|\s+$//g;
 
         # Extract trailing thread reply quote (preserving IRC color codes) before table/link parsing
-        if ($content =~ s/$REPLY_QUOTE_RE//) {
+        if (index($content, '@') >= 0 && index($content, '(') >= 0 && $content =~ s/$REPLY_QUOTE_RE//) {
             $reply_quote = $1 . $2 . $3;
             $content =~ s/\s+$//;
         }
         next if $content eq '';
 
-        my $clean = _clean_text($content);
+        my $clean = _strip_irc_fmt($content);
         $clean =~ s/^\s+|\s+$//g;
 
         # Omit Table header (\x02Alert ID ... Status ... Assignee\x02) and record column order
@@ -745,32 +881,26 @@ sub _compact_format_card {
         if ($in_table_row) {
             my @parts = split(/\s{2,}/, $content);
             if (@parts >= 2) {
-                my %row;
                 for my $i (0 .. $#table_headers) {
-                    $row{$table_headers[$i]} = $parts[$i] if defined $parts[$i];
-                }
-
-                for my $k (keys %row) {
-                    if ($k =~ /^Alert ID/i) {
-                        my $aid = _clean_text($row{$k});
+                    my $val = $parts[$i];
+                    next unless defined $val;
+                    my $h = $table_headers[$i];
+                    if ($h =~ /^Alert ID/i) {
+                        my $aid = _strip_irc_fmt($val);
                         $aid =~ s/^\s+|\s+$//g;
+                        $raw_alert_id = $aid;
                         $alert_id = length($aid) ? "\x02$aid\x02" : '';
-                    } elsif ($k =~ /^Status/i) {
-                        $status = $row{$k};
+                    } elsif ($h =~ /^Status/i) {
+                        $status = $val;
                         $status =~ s/^\s+|\s+$//g;
-                    } elsif ($k =~ /^Assignee/i) {
-                        my $asn = _clean_text($row{$k});
+                    } elsif ($h =~ /^Assignee/i) {
+                        my $asn = _strip_irc_fmt($val);
                         $asn =~ s/^\s+|\s+$//g;
                         $assignee = ($asn !~ /^(?:\@\s*)?\[unknown to me\]$/i) ? $asn : '';
-                    }
-                }
-
-                # Preserve additional fields (e.g. Service)
-                for my $h (@table_headers) {
-                    if ($h !~ /^(?:Alert ID|Status|Assignee)/i && exists $row{$h} && length $row{$h}) {
-                        my $val = _clean_text($row{$h});
-                        $val =~ s/^\s+|\s+$//g;
-                        push @extra_fields, "($val)" if length $val;
+                    } elsif (length $val) {
+                        my $extra = _strip_irc_fmt($val);
+                        $extra =~ s/^\s+|\s+$//g;
+                        push @extra_fields, "($extra)" if length $extra;
                     }
                 }
             } else {
@@ -796,21 +926,26 @@ sub _compact_format_card {
 
         if ($in_actions) {
             # In Actions section: start new line on bullet with 2-space action indent; otherwise join
-            if ($content =~ s/^(?:➥|\xE2\x9E\xA5|\xE2\x80\xA2|[-*])\s*/ ➥ /) {
+            if ($content =~ s/^(?:➥|\xE2\x80\xA2|[-*])\s*/ ➥ /) {
                 push @kept_lines, $content;
             } elsif (@kept_lines) {
-                my $sep = (_clean_text($kept_lines[-1]) =~ $URL_SEP_PAT || $kept_lines[-1] =~ /\s\z/) ? '' : ' ';
+                my $sep = ($kept_lines[-1] =~ /\s\z/ || _needs_no_join_sep(_strip_irc_fmt($kept_lines[-1]))) ? '' : ' ';
                 $kept_lines[-1] .= $sep . $content;
             } else {
                 push @kept_lines, $content;
             }
         } else {
             # Outside Actions section: standardize bullets and stitch unfinished lines
-            if ($content =~ s/^(?:➥|\xE2\x9E\xA5|\xE2\x80\xA2|[-*])\s*/➥ /) {
+            if ($content =~ s/^(?:➥|\xE2\x80\xA2|[-*])\s*/➥ /) {
                 push @kept_lines, $content;
-            } elsif (@kept_lines && _is_line_open($kept_lines[-1])) {
-                my $sep = (_clean_text($kept_lines[-1]) =~ $URL_SEP_PAT || $kept_lines[-1] =~ /\s\z/) ? '' : ' ';
-                $kept_lines[-1] .= $sep . $content;
+            } elsif (@kept_lines) {
+                my $prev_clean = _strip_irc_fmt($kept_lines[-1]);
+                if (_is_line_open($kept_lines[-1], undef, $prev_clean)) {
+                    my $sep = ($kept_lines[-1] =~ /\s\z/ || _needs_no_join_sep($prev_clean)) ? '' : ' ';
+                    $kept_lines[-1] .= $sep . $content;
+                } else {
+                    push @kept_lines, $content;
+                }
             } else {
                 push @kept_lines, $content;
             }
@@ -820,16 +955,16 @@ sub _compact_format_card {
     # Avoid re-compacting messages already formatted by a prior pass or another script
     if (!$saw_table) {
         my $clean_main = defined($main) ? _clean_text($main) : '';
-        if ($clean_main =~ /\b$PD_ID_PAT\s+$STATUS_PAT/
-            || $clean_main =~ /$STATUS_PAT\s+$PD_ID_PAT\b/
-            || grep { _clean_text($_) =~ /(?:🮇|\|)\s*(?:➥|\xE2\x9E\xA5)\s*PagerDuty\s*\(/ } @block_lines) {
-            return @$lines;
+        return @$lines if $clean_main =~ $ID_BEFORE_STATUS_RE
+            || $clean_main =~ $STATUS_BEFORE_ID_RE;
+        for my $bl (@block_lines) {
+            return @$lines if index($bl, 'PagerDuty') >= 0 && _clean_text($bl) =~ $COMPACT_PD_LINK_RE;
         }
     }
 
     # Restore status colors (and bold/italics) when not already color-coded
     if (length($status) && $status !~ /(?:\x03|\x04|\x1b\[)/) {
-        my $clean_status = _clean_text($status);
+        my $clean_status = _strip_irc_fmt($status);
         $clean_status =~ s/^\s+|\s+$//g;
 
         if ($clean_status =~ /\bUNACKNOWLEDGED\b/) {
@@ -855,9 +990,10 @@ sub _compact_format_card {
 
     # Strip redundant leading incident ID + status or "Snoozed " echoed in fallback headers
     if ($saw_table && length($desc) && length($alert_id) && length($status)) {
-        my $raw_aid = _clean_text($alert_id);
-        $desc =~ s/^((?:[^\s:]+:\s+)?)$FMT_RE\Q$raw_aid\E$FMT_RE\s+$FMT_RE$STATUS_PAT$FMT_RE\s*/$1/;
-        $desc =~ s/^($FMT_RE)Snoozed\s+/$1/i if $status =~ /\bSNOOZED\b/;
+        if (length($raw_alert_id) && index($desc, $raw_alert_id) >= 0) {
+            $desc =~ s/^((?:[^\s:]+:\s+)?)$FMT_RE\Q$raw_alert_id\E$FMT_RE\s+$FMT_RE$STATUS_PAT$FMT_RE\s*/$1/;
+        }
+        $desc =~ s/$DESC_SNOOZED_PREFIX_RE/$1/ if $status =~ /\bSNOOZED\b/;
     }
 
     # Construct compact output matching historical templates
@@ -868,13 +1004,14 @@ sub _compact_format_card {
     if (length($assignee)) {
         (my $asn_nick = $assignee) =~ s/^\@//;
         if ($status =~ /\b(?:ACKNOWLEDGED|RESOLVED)\b/) {
-            if ($status =~ /\bRESOLVED\b/ && $desc =~ /^(?:[^\s:]+:\s+)?${FMT_RE}Resolved\s+(?:by|through)\b/i) {
+            if ($status =~ /\bRESOLVED\b/ && $desc =~ $DESC_RESOLVED_PREFIX_RE) {
                 $first = join(' ', grep { length($_) } ($lead, $desc, @extra_fields));
             } else {
                 # Template: {id} {status} by {assignee} : {desc} [{extra}]
                 $first = join(' ', grep { length($_) } ($lead, "by $assignee :", $desc, @extra_fields));
             }
-        } elsif ($status =~ /\bSNOOZED\b/ && $desc =~ /^(?:[^\s:]+:\s+)?${FMT_RE}(?:Snoozed\s+)?by\s+\@?\Q$asn_nick\E\b/i) {
+        } elsif ($status =~ /\bSNOOZED\b/ && index(lc($desc), lc($asn_nick)) >= 0
+                 && $desc =~ /^(?:[^\s:]+:\s+)?${FMT_RE}(?:Snoozed\s+)?by\s+\@?\Q$asn_nick\E\b/i) {
             $first = join(' ', grep { length($_) } ($lead, $desc, @extra_fields));
         } else {
             # Template: {id} {status} {desc} @ {assignee} [{extra}]
@@ -893,7 +1030,7 @@ sub _compact_format_card {
         my ($lbl_open, $lbl_close, $url_open, $url_close) = ("\x1d\x1f", "\x1f\x1d", "(", ")");
 
         for my $l (@kept_lines) {
-            if ($l =~ $ACTION_LINK_RE) {
+            if (index($l, '➥') >= 0 && index($l, '://') >= 0 && $l =~ $ACTION_LINK_RE) {
                 ($lbl_open, $lbl_close, $url_open, $url_close) = ($1, $2, $3, $4);
                 last;
             }
@@ -915,18 +1052,36 @@ sub _compact_format_card {
 my %COMPACT_ACTIVE_TID;
 
 sub compact_timer_flush {
-    my ($key) = @_;
+    my ($key, $force) = @_;
     my $st = delete $COMPACT_BUFFER{$key} or return;
-    Irssi::timeout_remove($st->{timer}) if defined $st->{timer};
+    if ($force) {
+        Irssi::timeout_remove($st->{timer}) if defined $st->{timer};
+    }
+    $st->{timer} = undef;
+
+    # Coalesced debounce: if more lines arrived after this timer was armed, wait for remaining delta
+    if (!$force && defined $st->{deadline}) {
+        my $rem = $st->{deadline} - Time::HiRes::time();
+        if ($rem >= 0.010) {
+            my $max_ms  = get_compact_timeout();
+            my $wait_ms = int($rem * 1000 + 0.5);
+            $wait_ms = $max_ms if $wait_ms > $max_ms;
+            $wait_ms = 10 if $wait_ms < 10;
+            $COMPACT_BUFFER{$key} = $st;
+            $st->{timer} = Irssi::timeout_add_once($wait_ms, 'compact_timer_flush', $key);
+            return;
+        }
+    }
 
     # Coordinate compact deadline: if an unfinished line belonging to this card is
     # still held by the rejoin timer, defer flush and let rejoining finish through
     # the normal handler.
-    my $rejoin_key = ($st->{server}->{tag} // '') . '/' . lc($st->{target}) . '/' . lc($st->{nick});
-    if (exists $REJOIN_BUFFER{$rejoin_key}
+    my $rejoin_key = $st->{channel_key};
+    if (!$force && defined($rejoin_key) && exists $REJOIN_BUFFER{$rejoin_key}
         && defined $REJOIN_BUFFER{$rejoin_key}->{compact_key}
         && $REJOIN_BUFFER{$rejoin_key}->{compact_key} eq $key) {
-        my $ms = Irssi::settings_get_int('is_pd_bot_compact_timeout') || 500;
+        my $ms = get_compact_timeout();
+        $st->{deadline} = Time::HiRes::time() + $ms / 1000;
         $COMPACT_BUFFER{$key} = $st;
         $st->{timer} = Irssi::timeout_add_once($ms, 'compact_timer_flush', $key);
         return;
@@ -955,91 +1110,81 @@ sub signal_message_public {
 
     # Allow compact re-emitted lines to pass straight through to Irssi display
     return if $COMPACT_EMITTING;
-    return unless $server && defined($msg) && defined($nick) && defined($target) && chatnet_enabled($server);
-    my $bot_nick = ($BOT_NICK //= Irssi::settings_get_str('is_pd_bot_nick'));
+    return unless $server && defined($msg) && defined($nick) && defined($target);
 
-    # Accept bot nick in any channel, or scrollback nick in &messages
-    return unless lc($nick) eq lc($bot_nick)
-        || (lc($target) eq '&messages' && lc($nick) =~ m{^\Q$bot_nick\E/});
+    # Fast-exit non-bot traffic before Irssi XS server/chatnet lookups
+    _ensure_bot_nick();
+    my $nick_lc = lc($nick);
+    my $target_lc;
+    if ($nick_lc ne $BOT_NICK_LC) {
+        return unless index($nick_lc, $BOT_NICK_PREFIX) == 0;
+        $target_lc = lc($target);
+        return unless $target_lc eq '&messages';
+    }
+    return unless chatnet_enabled($server);
 
-    # Include sender nick in the rejoin key to keep &messages streams separate
-    my $key = ($server->{tag} // '') . '/' . lc($target) . '/' . lc($nick);
-
-    # Core is-pd-bot incident caching (operates on complete lines)
+    $target_lc //= lc($target);
     my $server_tag = $server->{tag};
+    # Include sender nick in the rejoin key to keep &messages streams separate
+    my $key = ($server_tag // '') . "/$target_lc/$nick_lc";
     my $tid;
+    my $clean_msg;
 
     # Line Healing (Rejoin split URLs and action bullets) - active in ALL bot channels
-    if (Irssi::settings_get_bool('is_pd_bot_rejoin_urls') && !$REJOINING) {
+    if (get_rejoin_urls() && !$REJOINING) {
         my $st = $REJOIN_BUFFER{$key};
         my $join_count = 1;
         my $latest_fragment = $msg;
+        $clean_msg = _clean_text($msg);
 
-        # If waiting on an open line and current message is not a new post/header, stitch them
-        my $clean_prefix = _clean_text($msg);
-        $clean_prefix =~ s/^\s*$TS_PAT\s*//;
-        if ($st && $clean_prefix !~ $NEW_MSG_BOUNDARY) {
-            Irssi::timeout_remove($st->{timer}) if defined $st->{timer};
-            my $cont_msg = $msg;
-            $cont_msg =~ s/^\s*$FMT_RE$TS_PAT$FMT_RE\s*//;
-            $msg = _join_messages($st->{msg}, $cont_msg);
-            $join_count = ($st->{count} // 1) + 1;
-            $latest_fragment = $cont_msg;
-            delete $REJOIN_BUFFER{$key};
+        if ($st) {
+            # If waiting on an open line and current message is not a new post/header, stitch them
+            my $clean_prefix = $clean_msg;
+            $clean_prefix =~ s/$LEAD_TS_RE//;
+            if ($clean_prefix !~ $NEW_MSG_BOUNDARY) {
+                Irssi::timeout_remove($st->{timer}) if defined $st->{timer};
+                my $cont_msg = $msg;
+                $cont_msg =~ s/$STRIP_TS_FMT_RE//;
+                $msg = _join_messages($st->{msg}, $cont_msg);
+                $join_count = ($st->{count} // 1) + 1;
+                $latest_fragment = $cont_msg;
+                delete $REJOIN_BUFFER{$key};
 
-            unless ($join_count < 5 && _is_line_open($msg, $latest_fragment)) {
-                local $REJOINING = 1;
-                Irssi::signal_emit('message public', $server, $msg, $nick, $address, $target);
-                Irssi::signal_stop();
-                return;
+                $clean_msg = _clean_text($msg);
+                unless ($join_count < 5 && _is_line_open($msg, $latest_fragment, $clean_msg)) {
+                    local $REJOINING = 1;
+                    Irssi::signal_emit('message public', $server, $msg, $nick, $address, $target);
+                    Irssi::signal_stop();
+                    return;
+                }
+            } else {
+                Irssi::timeout_remove($st->{timer}) if defined $st->{timer};
+                timer_rejoin_flush($key);
             }
-        } elsif ($st) {
-            Irssi::timeout_remove($st->{timer}) if defined $st->{timer};
-            timer_rejoin_flush($key);
         }
 
-        if (_is_line_open($msg, $latest_fragment)) {
-            my $ms = Irssi::settings_get_int('is_pd_bot_rejoin_timeout') || 500;
+        if (_is_line_open($msg, $latest_fragment, $clean_msg)) {
+            my $ms = get_rejoin_timeout();
             my $pending_compact_key;
 
-            if (Irssi::settings_get_bool('is_pd_bot_compact_format')) {
-                my $pagerduty_channel = get_pagerduty_channel();
-                my $is_pd_chan       = (lc($target) eq lc($pagerduty_channel) && lc($nick) eq lc($bot_nick));
-                my $is_messages_chan = (lc($target) eq '&messages' && lc($nick) eq lc("$bot_nick/$pagerduty_channel"));
+            if (get_compact_format()) {
+                get_pagerduty_channel();
+                my $is_pd_chan       = ($target_lc eq $PD_CHANNEL_LC && $nick_lc eq $BOT_NICK_LC);
+                my $is_messages_chan = ($target_lc eq '&messages' && $nick_lc eq ($BOT_MESSAGES_NICK_LC //= "$BOT_NICK_LC/$PD_CHANNEL_LC"));
 
                 if ($is_pd_chan || $is_messages_chan) {
-                    my $channel_key = ($server->{tag} // '') . '/' . lc($target) . '/' . lc($nick);
-                    my $is_block = ($msg =~ $BLOCK_PREFIX) ? 1 : 0;
-                    my $line_tid;
+                    my $is_block = ((index($msg, '🮇') >= 0 || index($msg, '|') >= 0) && $msg =~ $BLOCK_PREFIX) ? 1 : 0;
 
                     # Extract thread IDs only from leading tags after optional timestamp
-                    my $leading = _clean_text($msg);
-                    $leading =~ s/^\s*//;
-                    $leading =~ s/^$TS_PAT\s*//;
-
-                    if ($leading =~ /^\[(?:->|↪)?\@\@([0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})/) {
-                        $line_tid = $1;
-                    } elsif ($leading =~ /^\[(?:->|↪)([0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})(?:…|\.\.\.|\]|,)/) {
-                        $line_tid = $1;
-                    } elsif ($leading =~ /^\[([0-9a-f]{3}|[0-9a-z]{26}|\$[0-9A-Za-z\-_\.]{1,43}|[0-9a-z]{1,25}(?:…|\.\.\.))\]/) {
-                        $line_tid = $1;
-                        $line_tid =~ s/(?:…|\.\.\.)$//;
-                    }
-                    $line_tid = resolve_thread_id($target, $line_tid) if $line_tid;
-
-                    # Expand cached thread ID prefixes before computing rejoin keys
-                    if ($line_tid && !is_canonical_tid($line_tid) && exists $THREAD_PD_MAP{$server_tag}
-                        && !exists $THREAD_PD_MAP{$server_tag}{$line_tid}) {
-                        my @matches = grep {
-                            is_canonical_tid($_) && index($_, $line_tid) == 0
-                        } keys %{$THREAD_PD_MAP{$server_tag}};
-                        $line_tid = $matches[0] if @matches == 1;
-                    }
+                    my $leading = $clean_msg;
+                    $leading =~ s/^\s+//;
+                    $leading =~ s/$LEAD_TS_RE//;
+                    my $line_tid = _extract_tid_from_leading($leading, $target, $server_tag);
 
                     if ($is_block) {
-                        $line_tid //= $COMPACT_ACTIVE_TID{$channel_key};
+                        $line_tid //= $COMPACT_ACTIVE_TID{$key};
                     }
-                    $pending_compact_key = $channel_key . '/' . ($line_tid // 'notid');
+                    $pending_compact_key = $key . '/' . ($line_tid // 'notid');
                 }
             }
 
@@ -1059,57 +1204,38 @@ sub signal_message_public {
     }
 
     # Restrict PagerDuty caching and compact formatting to #is-pagerduty and &messages
-    my $pagerduty_channel = get_pagerduty_channel();
-    my $is_pd_chan       = (lc($target) eq lc($pagerduty_channel) && lc($nick) eq lc($bot_nick));
-    my $is_messages_chan = (lc($target) eq '&messages' && lc($nick) eq lc("$bot_nick/$pagerduty_channel"));
+    get_pagerduty_channel();
+    my $is_pd_chan       = ($target_lc eq $PD_CHANNEL_LC && $nick_lc eq $BOT_NICK_LC);
+    my $is_messages_chan = ($target_lc eq '&messages' && $nick_lc eq ($BOT_MESSAGES_NICK_LC //= "$BOT_NICK_LC/$PD_CHANNEL_LC"));
     return unless ($is_pd_chan || $is_messages_chan);
 
-    my $status_pattern = $STATUS_PAT;
+    my $compact_enabled = get_compact_format();
+    return if !$compact_enabled && $is_messages_chan;
 
-    my $clean_msg = $msg;
-    $clean_msg =~ s/\x03(?:\d{1,2}(?:,\d{1,2})?)?//g;
-    $clean_msg =~ s/\x04(?:[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)?//g;
-    $clean_msg =~ s/[\x02\x0f\x11\x16\x1d\x1e\x1f]//g;
-    $clean_msg =~ s/$SPACE_RE/ /g;
-    my $bot_quote = qr/\Q${bot_nick}\E(?:\/\Q${pagerduty_channel}\E)?/;
-    $clean_msg =~ s/\(re (?>[^()]|(?<paren>\((?>[^()]|(?&paren))*\)))*?\@$bot_quote: (?>[^()]|(?&paren))*\)//g;
-    $clean_msg =~ s/\(re [^)]*?\@$bot_quote: .*?\)//g;
-
-    # Extract thread ID only from leading tag after optional timestamp
-    my $leading_tag_msg = $clean_msg;
-    $leading_tag_msg =~ s/^\s*//;
-    $leading_tag_msg =~ s/^$TS_PAT\s*//;
-
-    if ($leading_tag_msg =~ /^\[(?:->|↪)?\@\@([0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})/) {
-        $tid = $1;
-    } elsif ($leading_tag_msg =~ /^\[(?:->|↪)([0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})(?:…|\.\.\.|\]|,)/) {
-        $tid = $1;
-    } elsif ($leading_tag_msg =~ /^\[([0-9a-f]{3}|[0-9a-z]{26}|\$[0-9A-Za-z\-_\.]{1,43}|[0-9a-z]{1,25}(?:…|\.\.\.))\]/) {
-        $tid = $1;
-        $tid =~ s/(?:…|\.\.\.)$//;
-    }
-    $tid = resolve_thread_id($target, $tid) if $tid;
-    # Explicit prefixes can outlive pending continuations; only expand a unique full ID.
-    if ($tid && !is_canonical_tid($tid) && exists $THREAD_PD_MAP{$server_tag}
-        && !exists $THREAD_PD_MAP{$server_tag}{$tid}) {
-        my @matches = grep {
-            is_canonical_tid($_) && index($_, $tid) == 0
-        } keys %{$THREAD_PD_MAP{$server_tag}};
-        $tid = $matches[0] if @matches == 1;
-    }
-    my $explicit_tid = $tid;
-    my $message_content = $clean_msg;
-
-    # Strip all supported replay timestamp forms before cache parsing
-    $message_content =~ s/^$TS_PAT\s*//;
-    if ($explicit_tid) {
-        $message_content =~ s/^\[(?:->|↪)?(?:\@\@)?(?:[0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})(?:…|\.\.\.)?(?:,[^\]]+)?\]\s*//;
+    $clean_msg //= _clean_text($msg);
+    if (index($clean_msg, '(re ') >= 0) {
+        _ensure_bot_quote_res();
+        $clean_msg =~ s/$BOT_QUOTE_RE1//g;
+        $clean_msg =~ s/$BOT_QUOTE_RE2//g;
     }
 
     # Prevent historical replay from modifying the live incident cache
-    my $is_replay = ($is_messages_chan || $clean_msg =~ /^\s*$TS_PAT/);
+    my $leading_tag_msg = $clean_msg;
+    $leading_tag_msg =~ s/^\s+//;
+    my $has_leading_ts = ($leading_tag_msg =~ s/$LEAD_TS_RE//) ? 1 : 0;
+    my $is_replay = ($is_messages_chan || $has_leading_ts) ? 1 : 0;
+    return if !$compact_enabled && $is_replay;
+
+    # Extract thread ID only from leading tag after optional timestamp
+    $tid = _extract_tid_from_leading($leading_tag_msg, $target, $server_tag);
+    my $explicit_tid = $tid;
 
     if ($is_pd_chan && !$is_replay) {
+        my $message_content = $clean_msg;
+        if ($explicit_tid) {
+            $message_content =~ s/\A\[(?:->|↪)?(?:\@\@)?(?:[0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})(?:…|\.\.\.)?(?:,[^\]]+)?\]\s*//;
+        }
+
         my $pd_id;
         my $cache = ($PD_CACHE{$server_tag} //= []);
 
@@ -1143,28 +1269,26 @@ sub signal_message_public {
             $tid = $PENDING_TID{$server_tag};
         }
 
-        my ($url_pd_id) = $clean_msg =~ m{incidents/((?:P[A-Z0-9]{6}|Q[A-Z0-9]{13}))\b};
-        my ($table_pd_id) = $message_content =~ /\A(?:🮇|\|)\s*((?:P[A-Z0-9]{6}|Q[A-Z0-9]{13}))\b/;
-        my ($status_pd_id, $raw_status) = $message_content =~ /((?:P[A-Z0-9]{6}|Q[A-Z0-9]{13}))\s+.*?($status_pattern)/;
-        my ($message_status) = $message_content =~ /($status_pattern)/;
+        my $has_table_marker = (index($message_content, '🮇') == 0 || index($message_content, '|') == 0) ? 1 : 0;
+        my ($url_pd_id)      = (index($clean_msg, 'incidents/') >= 0) ? ($clean_msg =~ $URL_PD_ID_RE) : ();
+        my ($table_pd_id)    = $has_table_marker ? ($message_content =~ $TABLE_PD_ID_RE) : ();
+        my ($message_status) = $message_content =~ $STATUS_CAPTURE_RE;
+        my ($status_pd_id, $raw_status) = defined($message_status) ? ($message_content =~ $STATUS_PD_ID_RE) : ();
         my $thread_pd_id;
-        $thread_pd_id = $1 if $explicit_tid
-            && $message_content =~ /\A((?:P[A-Z0-9]{6}|Q[A-Z0-9]{13}))\b/;
+        $thread_pd_id = $1 if $explicit_tid && !$has_table_marker
+            && $message_content =~ $THREAD_PD_ID_RE;
         my $recognized_pd_id = $status_pd_id || $table_pd_id || $url_pd_id || $thread_pd_id;
         my $has_pd_id = defined $recognized_pd_id;
-        my $has_status = defined $message_status;
-        my $has_table_marker = $message_content =~ /\A(?:🮇|\|)/;
-        my $same_thread = $explicit_tid && $PENDING_TID{$server_tag}
-            && is_thread_alias($server_tag, $explicit_tid, $PENDING_TID{$server_tag});
-        if ($PENDING_PD_ID{$server_tag} && !$has_pd_id
-            && !$has_table_marker && !$same_thread) {
+        if ($PENDING_PD_ID{$server_tag} && !$has_pd_id && !$has_table_marker
+            && !($explicit_tid && $PENDING_TID{$server_tag}
+                && is_thread_alias($server_tag, $explicit_tid, $PENDING_TID{$server_tag}))) {
             $PENDING_PD_ID{$server_tag} = undef;
             $PENDING_TID{$server_tag} = undef;
             delete $PENDING_SINCE{$server_tag};
         }
 
         # Track pending incident ID from a URL, table row, or status-bearing line
-        if ($recognized_pd_id && $clean_msg !~ /Alert ID/) {
+        if ($recognized_pd_id && index($clean_msg, 'Alert ID') < 0) {
             if ($PENDING_PD_ID{$server_tag} && $PENDING_PD_ID{$server_tag} ne $recognized_pd_id) {
                 $tid = $PENDING_TID{$server_tag} = undef unless $explicit_tid;
                 delete $PENDING_SINCE{$server_tag};
@@ -1174,7 +1298,7 @@ sub signal_message_public {
         }
 
         # Clean up resolved PagerDuty incident from cache (same-line or wrapped table)
-        if (($status_pd_id && $raw_status =~ /✅ RESOLVED/) || ($PENDING_PD_ID{$server_tag} && $clean_msg =~ /✅ RESOLVED/)) {
+        if (($status_pd_id && $raw_status eq '✅ RESOLVED') || ($PENDING_PD_ID{$server_tag} && index($clean_msg, '✅ RESOLVED') >= 0)) {
             my $resolved_id = $status_pd_id || $PENDING_PD_ID{$server_tag};
             set_thread_pd_map($server_tag, $tid, $resolved_id);
             if (is_pd_id_mapped($server_tag, $resolved_id)) {
@@ -1193,17 +1317,17 @@ sub signal_message_public {
             }
         }
         # Match active PagerDuty incidents to populate cache (same-line or wrapped table)
-        elsif ($status_pd_id && $raw_status !~ /✅ RESOLVED/) {
+        elsif ($status_pd_id && $raw_status ne '✅ RESOLVED') {
             $pd_id = $status_pd_id;
-            $PD_STATUS{$server_tag}{$pd_id} = ($raw_status =~ /UNACKNOWLEDGED/) ? '‼️ UNACKNOWLEDGED' : $raw_status;
+            $PD_STATUS{$server_tag}{$pd_id} = (index($raw_status, 'UNACKNOWLEDGED') >= 0) ? '‼️ UNACKNOWLEDGED' : $raw_status;
             set_thread_pd_map($server_tag, $tid, $pd_id);
             $PENDING_PD_ID{$server_tag} = undef;
             $PENDING_TID{$server_tag}   = undef;
         }
-        elsif ($PENDING_PD_ID{$server_tag} && $message_status && $message_status !~ /✅ RESOLVED/) {
+        elsif ($PENDING_PD_ID{$server_tag} && $message_status && $message_status ne '✅ RESOLVED') {
             $pd_id = $PENDING_PD_ID{$server_tag};
             $raw_status = $message_status;
-            $PD_STATUS{$server_tag}{$pd_id} = ($raw_status =~ /UNACKNOWLEDGED/) ? '‼️ UNACKNOWLEDGED' : $raw_status;
+            $PD_STATUS{$server_tag}{$pd_id} = (index($raw_status, 'UNACKNOWLEDGED') >= 0) ? '‼️ UNACKNOWLEDGED' : $raw_status;
             set_thread_pd_map($server_tag, $tid, $pd_id);
             $PENDING_PD_ID{$server_tag} = undef;
             $PENDING_TID{$server_tag}   = undef;
@@ -1231,7 +1355,8 @@ sub signal_message_public {
             # Store most recently seen PagerDuty incidents at the start.
             unshift(@$cache, $pd_id);
             # Remove last seen PagerDuty incidents if reached max. cache size.
-            if (scalar(@$cache) > get_pagerduty_cache_size()) {
+            my $max_cache = get_pagerduty_cache_size();
+            while (scalar(@$cache) > $max_cache) {
                 my $popped = pop(@$cache);
                 if ($popped && !is_pd_id_mapped($server_tag, $popped)) {
                     delete $PD_STATUS{$server_tag}{$popped};
@@ -1241,23 +1366,22 @@ sub signal_message_public {
     }
 
     # Presentation Layer (Buffer card if compact format enabled)
-    if (Irssi::settings_get_bool('is_pd_bot_compact_format')) {
+    if ($compact_enabled) {
         # Avoid re-buffering output already compacted by is-pd-bot-compact.pl (status before ID);
         # ID-before-status lines (e.g. say_incident_rs_status) stay buffered so table blocks remain attached.
-        my $is_already_compacted = ($clean_msg !~ /^\s*(?:$TS_PAT\s+)?(?:$TAG_PAT\s+)?(?:🮇|\||\xF0\x9F\xAE\x87)/
-            && $clean_msg =~ /$STATUS_PAT\s+$PD_ID_PAT\b/) ? 1 : 0;
-        return if $is_already_compacted;
-
-        # Check block prefix at the valid anchor position
-        my $is_block = ($msg =~ $BLOCK_PREFIX) ? 1 : 0;
-
-        # Track card thread independently of cache state so subsequent lines keep their thread
-        my $channel_key = ($server->{tag} // '') . '/' . lc($target) . '/' . lc($nick);
-        if ($is_block) {
-            $tid //= $COMPACT_ACTIVE_TID{$channel_key};
+        if ($clean_msg =~ $STATUS_BEFORE_ID_RE && $clean_msg !~ $CLEAN_BLOCK_PREFIX) {
+            return;
         }
 
-        my $compact_key = $channel_key . '/' . ($tid // 'notid');
+        # Check block prefix at the valid anchor position
+        my $is_block = ((index($msg, '🮇') >= 0 || index($msg, '|') >= 0) && $msg =~ $BLOCK_PREFIX) ? 1 : 0;
+
+        # Track card thread independently of cache state so subsequent lines keep their thread
+        if ($is_block) {
+            $tid //= $COMPACT_ACTIVE_TID{$key};
+        }
+
+        my $compact_key = $key . '/' . ($tid // 'notid');
         my $st = $COMPACT_BUFFER{$compact_key};
 
         if ($st && $is_block) {
@@ -1265,28 +1389,36 @@ sub signal_message_public {
             if (@{$st->{lines}} < 50) {
                 push @{$st->{lines}}, $msg;
             } else {
-                compact_timer_flush($compact_key);
+                compact_timer_flush($compact_key, 1);
                 return;
             }
         } else {
-            compact_timer_flush($compact_key) if $st;
+            compact_timer_flush($compact_key, 1) if $st;
             # Install replacement state after flushing the old card
-            $COMPACT_ACTIVE_TID{$channel_key} = $tid unless $is_block;
+            if (!$is_block) {
+                if (defined $tid) {
+                    $COMPACT_ACTIVE_TID{$key} = $tid;
+                } else {
+                    delete $COMPACT_ACTIVE_TID{$key};
+                }
+            }
 
-            $COMPACT_BUFFER{$compact_key} = {
+            $st = $COMPACT_BUFFER{$compact_key} = {
                 server      => $server,
                 nick        => $nick,
                 address     => $address,
                 target      => $target,
-                channel_key => $channel_key,
+                channel_key => $key,
                 tid         => $tid,
                 lines       => [$msg],
             };
         }
 
-        Irssi::timeout_remove($COMPACT_BUFFER{$compact_key}->{timer}) if defined $COMPACT_BUFFER{$compact_key}->{timer};
-        my $ms = Irssi::settings_get_int('is_pd_bot_compact_timeout') || 500;
-        $COMPACT_BUFFER{$compact_key}->{timer} = Irssi::timeout_add_once($ms, 'compact_timer_flush', $compact_key);
+        my $ms = get_compact_timeout();
+        $st->{deadline} = Time::HiRes::time() + $ms / 1000;
+        if (!defined $st->{timer}) {
+            $st->{timer} = Irssi::timeout_add_once($ms, 'compact_timer_flush', $compact_key);
+        }
 
         Irssi::signal_stop();
         return;
@@ -1297,7 +1429,8 @@ Irssi::signal_add_first('message public', 'signal_message_public');
 Irssi::signal_add('server disconnected', sub {
     my ($server) = @_;
     return unless $server && defined $server->{tag};
-    my $pfx = $server->{tag} . '/';
+    my $tag = $server->{tag};
+    my $pfx = $tag . '/';
     # Cancel pending rejoin timers before flushing
     for my $k (grep { index($_, $pfx) == 0 } keys %REJOIN_BUFFER) {
         my $st = delete $REJOIN_BUFFER{$k};
@@ -1307,43 +1440,71 @@ Irssi::signal_add('server disconnected', sub {
             Irssi::signal_emit('message public', $st->{server}, $st->{msg}, $st->{nick}, $st->{address}, $st->{target});
         }
     }
-    # Cancel pending compact timers before flushing
+    # Force-flush pending compact cards (removes each timer once)
     for my $k (grep { index($_, $pfx) == 0 } keys %COMPACT_BUFFER) {
-        my $st = $COMPACT_BUFFER{$k};
-        Irssi::timeout_remove($st->{timer}) if $st && defined $st->{timer};
-        compact_timer_flush($k);
+        compact_timer_flush($k, 1);
     }
+    for my $k (grep { index($_, $pfx) == 0 } keys %COMPACT_ACTIVE_TID) {
+        delete $COMPACT_ACTIVE_TID{$k};
+    }
+    delete $PENDING_PD_ID{$tag};
+    delete $PENDING_TID{$tag};
+    delete $PENDING_SINCE{$tag};
 });
+
+sub UNLOAD {
+    for my $k (keys %REJOIN_BUFFER) {
+        my $st = delete $REJOIN_BUFFER{$k};
+        next unless $st;
+        Irssi::timeout_remove($st->{timer}) if defined $st->{timer};
+        if ($st->{server} && $st->{server}->{connected}) {
+            local $REJOINING = 1;
+            Irssi::signal_emit('message public', $st->{server}, $st->{msg}, $st->{nick}, $st->{address}, $st->{target});
+        }
+    }
+    for my $k (keys %COMPACT_BUFFER) {
+        my $st = $COMPACT_BUFFER{$k};
+        if ($st && $st->{server} && $st->{server}->{connected}) {
+            compact_timer_flush($k, 1);
+        } else {
+            delete $COMPACT_BUFFER{$k};
+            Irssi::timeout_remove($st->{timer}) if $st && defined $st->{timer};
+        }
+    }
+    %COMPACT_ACTIVE_TID = ();
+}
 
 # Tab auto-completion for PagerDuty incident IDs in cache
 sub signal_complete_word_pagerduty {
     my ($complist, $window, $word, $linestart, $want_space) = @_;
 
-    return unless $window && chatnet_enabled($window->{active_server});
-    return unless $window->{active};
+    return unless defined($word) && $word =~ /\A[PQ]/i;
+    return unless $window && $window->{active} && chatnet_enabled($window->{active_server});
     my $server_tag = $window->{active_server}->{tag};
 
     my $pagerduty_channel = get_pagerduty_channel();
-    return unless (lc($window->{active}->{name}) eq lc($pagerduty_channel)
-                   || lc($window->{active}->{name}) eq '&messages'
-                   || $window->{active}->{name} =~ /^@@/);
+    my $active_name       = $window->{active}->{name};
+    return unless defined $active_name;
+    my $active_name_lc = lc($active_name);
+    return unless ($active_name_lc eq $PD_CHANNEL_LC
+                   || $active_name_lc eq '&messages'
+                   || index($active_name, '@@') == 0);
 
-    return unless $word =~ /^[PQ]/i;
-
+    my $word_uc = uc($word);
     my %seen;
     # Prioritize thread-mapped incident if replying in a thread context
     my $thread_id;
     if ($linestart && $linestart =~ /^@@([0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})/i) {
         $thread_id = $1;
-    } elsif ($window->{active}->{name} =~ /^@@([0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})/i) {
+    } elsif ($active_name =~ /^@@([0-9a-z]{1,26}|\$[0-9A-Za-z\-_\.]{1,43})/i) {
         $thread_id = $1;
     }
 
     if ($thread_id) {
-        my $channel = (lc($window->{active}->{name}) eq lc($pagerduty_channel)) ? $window->{active}->{name} : $pagerduty_channel;
+        my $channel = ($active_name_lc eq $PD_CHANNEL_LC) ? $active_name : $pagerduty_channel;
         my $target_tid = resolve_thread_id($channel, $thread_id);
         my $mapped_id = find_thread_pd_id($server_tag, $target_tid);
-        if ($mapped_id && index(uc($mapped_id), uc($word)) == 0) {
+        if ($mapped_id && index(uc($mapped_id), $word_uc) == 0) {
             push(@$complist, $mapped_id);
             $seen{$mapped_id} = 1;
         }
@@ -1351,7 +1512,7 @@ sub signal_complete_word_pagerduty {
 
     foreach my $pd_id (@{$PD_CACHE{$server_tag} // []}) {
         next if $seen{$pd_id}++;
-        push(@$complist, $pd_id) if index(uc($pd_id), uc($word)) == 0;
+        push(@$complist, $pd_id) if index(uc($pd_id), $word_uc) == 0;
     }
 }
 Irssi::signal_add_last('complete word', 'signal_complete_word_pagerduty');
