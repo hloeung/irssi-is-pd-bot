@@ -75,7 +75,7 @@ if ($legacy_cache_size > 0) {
 sub _ensure_bot_nick {
     if (!defined $BOT_NICK) {
         $BOT_NICK        = Irssi::settings_get_str('is_pd_bot_nick');
-        $BOT_NICK        = 'is-pd-bot' unless defined $BOT_NICK;
+        $BOT_NICK        = 'is-pd-bot' unless defined($BOT_NICK) && length($BOT_NICK);
         $BOT_NICK_LC     = lc($BOT_NICK);
         $BOT_NICK_PREFIX = "$BOT_NICK_LC/";
     }
@@ -94,7 +94,7 @@ sub get_pagerduty_url {
 sub get_pagerduty_channel {
     if (!defined $PD_CHANNEL) {
         $PD_CHANNEL = Irssi::settings_get_str('is_pd_bot_pagerduty_channel');
-        $PD_CHANNEL = 'is-pagerduty' unless defined $PD_CHANNEL;
+        $PD_CHANNEL = 'is-pagerduty' unless defined($PD_CHANNEL) && length($PD_CHANNEL);
         $PD_CHANNEL = "#$PD_CHANNEL" unless $PD_CHANNEL =~ /^#/;
         $PD_CHANNEL_LC = lc($PD_CHANNEL);
     }
@@ -118,7 +118,7 @@ sub get_rejoin_urls {
 sub get_rejoin_timeout {
     if (!defined $REJOIN_TIMEOUT) {
         my $ms = Irssi::settings_get_int('is_pd_bot_rejoin_timeout');
-        $REJOIN_TIMEOUT = ($ms && $ms > 0) ? $ms : 500;
+        $REJOIN_TIMEOUT = ($ms && $ms > 0) ? ($ms < 10 ? 10 : $ms) : 500;
     }
     return $REJOIN_TIMEOUT;
 }
@@ -130,7 +130,7 @@ sub get_compact_format {
 sub get_compact_timeout {
     if (!defined $COMPACT_TIMEOUT) {
         my $ms = Irssi::settings_get_int('is_pd_bot_compact_timeout');
-        $COMPACT_TIMEOUT = ($ms && $ms > 0) ? $ms : 500;
+        $COMPACT_TIMEOUT = ($ms && $ms > 0) ? ($ms < 10 ? 10 : $ms) : 500;
     }
     return $COMPACT_TIMEOUT;
 }
@@ -1049,6 +1049,14 @@ sub _compact_format_card {
     return @out;
 }
 
+my $HAS_MONOTONIC = do { local $@; defined eval { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) } };
+
+sub _now_sec {
+    return $HAS_MONOTONIC
+        ? Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC())
+        : Time::HiRes::time();
+}
+
 my %COMPACT_ACTIVE_TID;
 
 sub compact_timer_flush {
@@ -1061,11 +1069,15 @@ sub compact_timer_flush {
 
     # Coalesced debounce: if more lines arrived after this timer was armed, wait for remaining delta
     if (!$force && defined $st->{deadline}) {
-        my $rem = $st->{deadline} - Time::HiRes::time();
+        my $now = _now_sec();
+        my $rem = $st->{deadline} - $now;
         if ($rem >= 0.010) {
             my $max_ms  = get_compact_timeout();
             my $wait_ms = int($rem * 1000 + 0.5);
-            $wait_ms = $max_ms if $wait_ms > $max_ms;
+            if ($wait_ms > $max_ms) {
+                $wait_ms = $max_ms;
+                $st->{deadline} = $now + $max_ms / 1000;
+            }
             $wait_ms = 10 if $wait_ms < 10;
             $COMPACT_BUFFER{$key} = $st;
             $st->{timer} = Irssi::timeout_add_once($wait_ms, 'compact_timer_flush', $key);
@@ -1081,7 +1093,7 @@ sub compact_timer_flush {
         && defined $REJOIN_BUFFER{$rejoin_key}->{compact_key}
         && $REJOIN_BUFFER{$rejoin_key}->{compact_key} eq $key) {
         my $ms = get_compact_timeout();
-        $st->{deadline} = Time::HiRes::time() + $ms / 1000;
+        $st->{deadline} = _now_sec() + $ms / 1000;
         $COMPACT_BUFFER{$key} = $st;
         $st->{timer} = Irssi::timeout_add_once($ms, 'compact_timer_flush', $key);
         return;
@@ -1135,6 +1147,7 @@ sub signal_message_public {
         my $st = $REJOIN_BUFFER{$key};
         my $join_count = 1;
         my $latest_fragment = $msg;
+        my $still_open = 0;
         $clean_msg = _clean_text($msg);
 
         if ($st) {
@@ -1157,13 +1170,14 @@ sub signal_message_public {
                     Irssi::signal_stop();
                     return;
                 }
+                $still_open = 1;
             } else {
                 Irssi::timeout_remove($st->{timer}) if defined $st->{timer};
                 timer_rejoin_flush($key);
             }
         }
 
-        if (_is_line_open($msg, $latest_fragment, $clean_msg)) {
+        if ($still_open || _is_line_open($msg, $latest_fragment, $clean_msg)) {
             my $ms = get_rejoin_timeout();
             my $pending_compact_key;
 
@@ -1415,7 +1429,7 @@ sub signal_message_public {
         }
 
         my $ms = get_compact_timeout();
-        $st->{deadline} = Time::HiRes::time() + $ms / 1000;
+        $st->{deadline} = _now_sec() + $ms / 1000;
         if (!defined $st->{timer}) {
             $st->{timer} = Irssi::timeout_add_once($ms, 'compact_timer_flush', $compact_key);
         }
@@ -1458,14 +1472,15 @@ sub UNLOAD {
         next unless $st;
         Irssi::timeout_remove($st->{timer}) if defined $st->{timer};
         if ($st->{server} && $st->{server}->{connected}) {
-            local $REJOINING = 1;
-            Irssi::signal_emit('message public', $st->{server}, $st->{msg}, $st->{nick}, $st->{address}, $st->{target});
+            local ($REJOINING, $@) = (1, undef);
+            eval { Irssi::signal_emit('message public', $st->{server}, $st->{msg}, $st->{nick}, $st->{address}, $st->{target}) };
         }
     }
     for my $k (keys %COMPACT_BUFFER) {
         my $st = $COMPACT_BUFFER{$k};
         if ($st && $st->{server} && $st->{server}->{connected}) {
-            compact_timer_flush($k, 1);
+            local $@;
+            eval { compact_timer_flush($k, 1) };
         } else {
             delete $COMPACT_BUFFER{$k};
             Irssi::timeout_remove($st->{timer}) if $st && defined $st->{timer};
@@ -1481,6 +1496,7 @@ sub signal_complete_word_pagerduty {
     return unless defined($word) && $word =~ /\A[PQ]/i;
     return unless $window && $window->{active} && chatnet_enabled($window->{active_server});
     my $server_tag = $window->{active_server}->{tag};
+    return unless defined $server_tag;
 
     my $pagerduty_channel = get_pagerduty_channel();
     my $active_name       = $window->{active}->{name};
